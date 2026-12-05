@@ -1,0 +1,6 @@
+{
+  "name": "نرخ‌نما | NerkhNama",
+  "description": "پلتفرم هوشمند رصد لحظه‌ای قیمت طلای ۱۸ عیار، مظنه آب‌شده و انس جهانی با اعتبارسنجی دقیق و بازرسی هوشمند داده‌ها",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

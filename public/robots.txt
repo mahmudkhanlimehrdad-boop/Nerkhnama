@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /api/admin/
+Disallow: /admin
+Disallow: /inspector
+Disallow: /status
+
+Sitemap: /sitemap.xml
