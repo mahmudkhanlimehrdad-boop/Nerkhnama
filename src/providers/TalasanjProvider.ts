@@ -110,6 +110,8 @@ export class TalasanjProvider implements PriceProvider {
     latestQuotes: [],
   };
 
+  private pricesApiCooldownUntilMs = 0;
+
   isConfigured(): boolean {
     return true;
   }
@@ -125,6 +127,8 @@ export class TalasanjProvider implements PriceProvider {
   private buildHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
       Referer: 'https://talasanj.info/',
       'User-Agent': 'NerkhNama/1.0',
       'X-Client-Name': 'NerkhNama',
@@ -153,10 +157,14 @@ export class TalasanjProvider implements PriceProvider {
     try {
       const res = await fetch(TALASANJ_PRICES_ENDPOINT, {
         method: 'GET',
+        cache: 'no-store',
         headers: this.buildHeaders(),
         signal: controller.signal,
       });
       if (!res.ok) {
+        if ((res.status === 401 || res.status === 403 || res.status === 429) && !(process.env.TALASANJ_API_KEY || '').trim()) {
+          this.pricesApiCooldownUntilMs = Date.now() + 30 * 60 * 1000;
+        }
         throw new Error(`HTTP_${res.status}`);
       }
       const data = (await res.json()) as TalasanjPricesApiResponse;
@@ -223,6 +231,7 @@ export class TalasanjProvider implements PriceProvider {
     try {
       const res = await fetch(TALASANJ_WIDGET_ENDPOINT, {
         method: 'GET',
+        cache: 'no-store',
         headers: this.buildHeaders(),
         signal: controller.signal,
       });
@@ -299,11 +308,16 @@ export class TalasanjProvider implements PriceProvider {
       let usedEndpoint = TALASANJ_PRICES_ENDPOINT;
       let parsed: Awaited<ReturnType<TalasanjProvider['fetchFromPricesApi']>>;
 
-      try {
-        parsed = await this.fetchFromPricesApi(fetchedAt);
-      } catch {
+      if (Date.now() < this.pricesApiCooldownUntilMs) {
         usedEndpoint = TALASANJ_WIDGET_ENDPOINT;
         parsed = await this.fetchFromWidgetFallback(fetchedAt);
+      } else {
+        try {
+          parsed = await this.fetchFromPricesApi(fetchedAt);
+        } catch {
+          usedEndpoint = TALASANJ_WIDGET_ENDPOINT;
+          parsed = await this.fetchFromWidgetFallback(fetchedAt);
+        }
       }
 
       this.diagnostics = {

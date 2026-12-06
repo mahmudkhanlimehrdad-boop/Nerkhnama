@@ -16,6 +16,28 @@ export const INSPECTOR_SYSTEM_INSTRUCTION = `
 11. در بخش ارزیابی زمانی، حتماً بررسی کنید که آیا داده‌های دریافتی از APIها به‌طور مستمر در حال بروزرسانی هستند یا متوقف/قدیمی شده‌اند (مقایسه source_timestamp با زمان فعلی nowIso و بررسی خطای دریافت)؛ اگر داده‌ای بیش از ۱۰ دقیقه قدیمی شده باشد یا دریافت با خطا مواجه شده باشد، وضعیت آن دارایی را REVIEW قرار داده و در خلاصه فارسی صراحتاً وضعیت بروزرسانی را گزارش کنید.
 `.trim();
 
+export const AUXILIARY_INSPECTOR_SYSTEM_INSTRUCTION = `
+${INSPECTOR_SYSTEM_INSTRUCTION}
+
+ساختار اجباری خروجی JSON (فقط یک آبجکت JSON معتبر بدون هیچ متن اضافه یا کد مارک‌داون برگردانید):
+{
+  "overall_status": "APPROVED" | "REVIEW" | "REJECTED",
+  "confidence": 0-100 (عدد صحیح),
+  "summary": "گزارش خلاصه و دقیق فارسی در ۱ تا ۳ جمله",
+  "checks": [
+    {
+      "price_type": "gold_18k" | "gold_mesghal" | "xau",
+      "status": "APPROVED" | "REVIEW" | "REJECTED",
+      "issue": null یا کد کوتاه انگلیسی خطا,
+      "explanation": "توضیح کوتاه فارسی نتیجه بررسی این دارایی"
+    }
+  ],
+  "anomalies": ["فهرست ناهنجاری‌های یافت‌شده به فارسی (یا آرایه خالی [])"],
+  "recommendations": ["فهرست پیشنهادها به فارسی (یا آرایه خالی [])"],
+  "checked_at": "زمان ISO 8601 UTC"
+}
+`.trim();
+
 export function buildInspectorPrompt(payload: {
   currentQuotes: unknown[];
   recentHistory: unknown[];

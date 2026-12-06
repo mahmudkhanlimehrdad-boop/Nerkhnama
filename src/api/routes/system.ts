@@ -1,4 +1,5 @@
 import {Router} from 'express';
+import {AuxiliaryAiClient} from '../../ai/AuxiliaryAiClient.ts';
 import {GeminiClientManager} from '../../ai/GeminiClient.ts';
 import {InspectionRepository} from '../../database/InspectionRepository.ts';
 import {PriceRepository} from '../../database/PriceRepository.ts';
@@ -14,7 +15,7 @@ systemRouter.get('/health', requireAdmin, (_req, res) => {
   const latest = PriceService.getLatestApprovedPublicPrices();
   const counts = PriceRepository.getCountsByValidationStatus();
   const latestInspection = InspectionRepository.getLatest();
-  const dailyUsed = InspectionRepository.countToday();
+  const dailyUsed = InspectionRepository.countGeminiToday();
 
   const summary: ServiceStatusSummary = {
     priceService: {
@@ -32,7 +33,9 @@ systemRouter.get('/health', requireAdmin, (_req, res) => {
     },
     aiService: {
       enabled: GeminiClientManager.isEnabled(),
-      available: GeminiClientManager.isEnabled() && GeminiClientManager.isKeyConfigured(),
+      available:
+        GeminiClientManager.isEnabled() &&
+        (GeminiClientManager.isKeyConfigured() || AuxiliaryAiClient.isKeyConfigured()),
       modelName: GeminiClientManager.getConfiguredModel(),
       modelVerified: GeminiClientManager.modelVerified,
       dailyLimit: GeminiClientManager.getDailyLimit(),
@@ -40,6 +43,10 @@ systemRouter.get('/health', requireAdmin, (_req, res) => {
       inspectionIntervalSeconds: InspectionService.getInspectionIntervalSeconds(),
       lastInspectionAt: latestInspection?.checked_at ?? null,
       lastError: GeminiClientManager.lastError,
+      auxiliaryConfigured: AuxiliaryAiClient.isKeyConfigured(),
+      auxiliaryModelName: AuxiliaryAiClient.getModelName(),
+      auxiliaryLastUsedAt: AuxiliaryAiClient.lastUsedAt,
+      auxiliaryLastError: AuxiliaryAiClient.lastError,
     },
     database: {
       connected: true,

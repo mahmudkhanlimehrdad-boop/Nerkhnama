@@ -33,7 +33,8 @@ const ASSET_META: Record<AssetType, {titleFa: string; subtitleFa: string; unitFa
 
 const TARGET_ASSETS: AssetType[] = ['gold_18k', 'gold_mesghal', 'xau'];
 const STALE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
-const MANUAL_COOLDOWN_MS = 20 * 1000; // 20 seconds cooldown against excessive API calls
+const MANUAL_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown against excessive manual clicks
+const AUTO_AI_SCHEDULER_COOLDOWN_MS = 5 * 60 * 1000; // Prevent 20s price ticks from exhausting daily AI quota
 
 const primaryProvider = new NerkhAraProvider();
 const secondaryProvider = new SecondaryProvider();
@@ -62,19 +63,20 @@ export const PriceService = {
   lastTalasanjFetchAtMs: 0,
   lastTalasanjQuotes: [] as RawProviderQuote[],
   lastSecondaryQuotes: [] as RawProviderQuote[],
+  lastAutoAiInspectAtMs: 0,
   isFetching: false,
 
   getRefreshIntervalSeconds(): number {
     const raw = Number.parseInt(SystemRepository.getSetting('refresh_interval_seconds'), 10);
-    if (Number.isFinite(raw) && raw >= 60 && raw <= 3600) {
+    if (Number.isFinite(raw) && raw >= 20 && raw <= 3600) {
       return raw;
     }
-    return 120;
+    return 20;
   },
 
   getSecondaryIntervalSeconds(): number {
     const raw = Number.parseInt(SystemRepository.getSetting('secondary_interval_seconds'), 10);
-    if (Number.isFinite(raw) && raw >= 60 && raw <= 86400) {
+    if (Number.isFinite(raw) && raw <= 86400 && raw >= 60) {
       return raw;
     }
     return 1800;
@@ -82,10 +84,10 @@ export const PriceService = {
 
   getAuxiliaryIntervalSeconds(): number {
     const raw = Number.parseInt(SystemRepository.getSetting('auxiliary_interval_seconds'), 10);
-    if (Number.isFinite(raw) && raw >= 30 && raw <= 3600) {
+    if (Number.isFinite(raw) && raw >= 20 && raw <= 3600) {
       return raw;
     }
-    return 120;
+    return 20;
   },
 
   getLatestAuxiliaryQuotes(): RawProviderQuote[] {
@@ -152,7 +154,7 @@ export const PriceService = {
           trigger === 'startup' ||
           trigger === 'admin' ||
           trigger === 'manual' ||
-          nowMs - this.lastTalasanjFetchAtMs >= auxiliaryIntervalMs;
+          nowMs - this.lastTalasanjFetchAtMs >= Math.max(0, auxiliaryIntervalMs - 2000);
 
         const [primaryResult, initialTalasanjResult] = await Promise.all([
           primaryProvider.fetchLatestPrices(),
@@ -170,7 +172,7 @@ export const PriceService = {
 
         let talasanjQuotes: RawProviderQuote[] = this.lastTalasanjQuotes;
         if (talasanjResult) {
-          this.lastTalasanjFetchAtMs = Date.now();
+          this.lastTalasanjFetchAtMs = nowMs;
           if (talasanjResult.error && talasanjResult.quotes.length === 0) {
             SystemRepository.log(
               'talasanj_provider',
@@ -292,7 +294,12 @@ export const PriceService = {
         const latestRecordsForAi: PriceRecord[] = [];
         const primaryHandledAssets = new Map<
           AssetType,
-          {rejected: boolean; isHealthyFresh: boolean; sourceTimestampMs: number}
+          {
+            rejected: boolean;
+            isHealthyFresh: boolean;
+            sourceTimestampMs: number;
+            referencePrice: number;
+          }
         >();
 
         for (const quote of primaryResult.quotes) {
@@ -332,6 +339,7 @@ export const PriceService = {
             rejected: outcome.status === 'REJECTED',
             isHealthyFresh: outcome.status !== 'REJECTED' && !outcome.isStale,
             sourceTimestampMs: Number.isNaN(tsMs) ? 0 : tsMs,
+            referencePrice,
           });
 
           if (inserted && record) {
@@ -348,7 +356,7 @@ export const PriceService = {
           }
         }
 
-        // Auxiliary Talasanj rescue: fill missing/rejected assets OR rescue stale primary quotes when Talasanj is fresher
+        // Auxiliary Talasanj sync & rescue: fill missing/rejected assets OR apply fresher 20s Talasanj updates
         const auxiliaryRescuedAssets: AssetType[] = [];
         for (const assetType of TARGET_ASSETS) {
           const primaryState = primaryHandledAssets.get(assetType);
@@ -360,10 +368,18 @@ export const PriceService = {
 
           const talTsMs = talQuote.sourceTimestamp ? Date.parse(talQuote.sourceTimestamp) : 0;
           const isTalFresh = !talOutcome.isStale && Number.isFinite(talTsMs) && talTsMs > 0;
+          const talRef =
+            typeof talQuote.referencePrice === 'number' && Number.isFinite(talQuote.referencePrice)
+              ? talQuote.referencePrice
+              : 0;
+          const talIsNewer = isTalFresh && (!primaryState || talTsMs > primaryState.sourceTimestampMs);
+          const talHasNewPrice = primaryState ? talRef !== primaryState.referencePrice : true;
+
           const needsRescue =
             !primaryState ||
             primaryState.rejected ||
-            (!primaryState.isHealthyFresh && isTalFresh && talTsMs > primaryState.sourceTimestampMs);
+            (!primaryState.isHealthyFresh && talIsNewer) ||
+            (talIsNewer && (talHasNewPrice || talTsMs - primaryState.sourceTimestampMs >= 20000));
 
           if (!needsRescue) continue;
 
@@ -439,9 +455,18 @@ export const PriceService = {
           `دریافت موفق (${trigger}): ${insertedCount} رکورد جدید، ${skippedDuplicateCount} تکراری، ${reviewCount} نیازمند بررسی، ${rejectedCount} ردشده.`
         );
 
-        // Trigger AI inspection immediately if new/suspicious records arrived (unless skipped by 5m inspection cycle)
-        const needsAi = !options.skipAutoAi && (newlyInsertedForAi.length > 0 || reviewCount > 0);
+        // Trigger AI inspection immediately on anomalies/manual/startup, or at most every 5m during 20s scheduler ticks
+        const nowForAi = Date.now();
+        const schedulerAiDue =
+          trigger !== 'scheduler' ||
+          reviewCount > 0 ||
+          nowForAi - this.lastAutoAiInspectAtMs >= AUTO_AI_SCHEDULER_COOLDOWN_MS;
+        const needsAi =
+          !options.skipAutoAi &&
+          (newlyInsertedForAi.length > 0 || reviewCount > 0) &&
+          schedulerAiDue;
         if (needsAi && latestRecordsForAi.length > 0) {
+          this.lastAutoAiInspectAtMs = nowForAi;
           void InspectionService.inspectBatch(latestRecordsForAi, {
             secondaryQuotes: this.getLatestAuxiliaryQuotes(),
             feedTelemetry: {

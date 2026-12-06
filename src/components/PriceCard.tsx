@@ -15,7 +15,6 @@ import {
   formatPercent,
   formatPrice,
   formatTehranDateTime,
-  toPersianDigits,
   translateValidationStatus,
 } from '../utils/formatters.ts';
 
@@ -230,14 +229,10 @@ export const PriceCard: React.FC<PriceCardProps> = ({
           </span>
         </div>
 
-        {(asset.isStale || isOfflineSnapshot) && (
+        {isOfflineSnapshot && (
           <div className="flex items-center gap-1.5 text-[#c9580e] dark:text-[#f89640] pt-1">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {isOfflineSnapshot
-                ? 'داده ذخیره‌شده آفلاین (غیرزنده)'
-                : `اطلاعات قدیمی است (${toPersianDigits(asset.ageMinutes)} دقیقه پیش)`}
-            </span>
+            <span>داده ذخیره‌شده آفلاین (غیرزنده)</span>
           </div>
         )}
       </div>

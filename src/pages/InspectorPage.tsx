@@ -27,6 +27,10 @@ interface AiStatusPayload {
   inspectionIntervalSeconds: number;
   lastInspectionAt: string | null;
   lastError: string | null;
+  auxiliaryConfigured?: boolean;
+  auxiliaryModelName?: string;
+  auxiliaryLastUsedAt?: string | null;
+  auxiliaryLastError?: string | null;
   latestInspection: InspectionResult | null;
   recordCounts: {approved: number; review: number; rejected: number};
 }
@@ -239,19 +243,21 @@ export const InspectorPage: React.FC<InspectorPageProps> = ({
         </div>
       </div>
 
-      {/* Gemini Error Notice if unavailable */}
+      {/* Gemini / Auxiliary AI Error Notice */}
       {status && (!status.available || status.lastError) && (
         <div className="rounded-[10px] glass-panel border-[#f89640]/45 p-4 text-xs text-[var(--nn-cream)] flex items-center gap-2.5">
           <AlertCircle className="w-4 h-4 shrink-0 text-[#f89640]" />
           <span>
             {!status.enabled
-              ? 'بازرس هوشمند Gemini در تنظیمات غیرفعال است. نمایش قیمت‌های تاییدشده بدون وقفه ادامه دارد.'
-              : status.lastError || 'سرویس Gemini در دسترس نیست؛ اعتبارسنجی قطعی همچنان فعال است.'}
+              ? 'بازرس هوشمند در تنظیمات غیرفعال است. نمایش قیمت‌های تاییدشده بدون وقفه ادامه دارد.'
+              : status.auxiliaryConfigured && status.lastError
+              ? `Gemini با محدودیت یا خطا مواجه شد (${status.lastError})؛ بازرسی از طریق ایجینت کمکی (${status.auxiliaryModelName || 'experiential-small-model'}) پشتیبانی می‌شود.`
+              : status.lastError || 'سرویس هوش مصنوعی در دسترس نیست؛ اعتبارسنجی قطعی همچنان فعال است.'}
           </span>
         </div>
       )}
 
-      {/* Latest Gemini Persian Report & Per-Asset Checks */}
+      {/* Latest AI Persian Report & Per-Asset Checks */}
       {loading ? (
         <div className="rounded-[10px] glass-panel p-8 text-center text-sm text-[var(--nn-mid)]">
           در حال بارگذاری گزارش‌های بازرسی...
@@ -261,7 +267,7 @@ export const InspectorPage: React.FC<InspectorPageProps> = ({
           <div className="lg:col-span-2 rounded-[10px] glass-panel p-6 space-y-5">
             <div>
               <h3 className="text-base font-bold text-[var(--nn-cream)]">
-                گزارش تحلیلی فارسی Gemini
+                گزارش تحلیلی فارسی ({latest.model_name})
               </h3>
               <p className="mt-2 text-sm leading-7 text-[var(--nn-soft)]">
                 {latest.summary}

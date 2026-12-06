@@ -81,23 +81,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </div>
       )}
 
-      {/* Upstream Outage or Stale Warning (>10 minutes) */}
-      {isOnline && (!serviceAvailable || staleWarning) && (
+      {/* Upstream Outage Warning */}
+      {isOnline && !serviceAvailable && (
         <div
           role="alert"
           className="rounded-[10px] glass-panel border-[#f89640]/45 p-4 flex items-start gap-3 text-sm text-[var(--nn-cream)]"
         >
           <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#f89640]" />
           <div>
-            <div className="font-bold">
-              {!serviceAvailable
-                ? 'اختلال موقت در ارتباط با سرویس قیمت'
-                : 'اطلاعات قدیمی است'}
-            </div>
+            <div className="font-bold">اختلال موقت در ارتباط با سرویس قیمت</div>
             <p className="text-xs mt-1 text-[var(--nn-mid)]">
               {serviceError ? `${serviceError} · ` : ''}
               {lastSuccessfulFetch
-                ? `آخرین دریافت موفق: ${formatTehranDateTime(lastSuccessfulFetch)} — آخرین داده‌های معتبر تاییدشده حفظ شده‌اند و به‌عنوان قیمت لحظه‌ای معرفی نمی‌شوند.`
+                ? `آخرین دریافت موفق: ${formatTehranDateTime(lastSuccessfulFetch)} — آخرین داده‌های معتبر تاییدشده حفظ شده‌اند.`
                 : 'هنوز داده تاییدشده‌ای در سیستم ثبت نشده است.'}
             </p>
           </div>
@@ -105,21 +101,31 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       )}
 
       {/* Hero Heading */}
-      <section className="pt-2">
-        <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[var(--nn-cream)] text-balance">
-          نمای لحظه‌ای بازار طلا
-        </h1>
-        <p className="text-sm text-[var(--nn-mid)] mt-1.5">
-          قیمت‌های واقعی تاییدشده پس از اعتبارسنجی فنی
-          {lastSuccessfulFetch && (
-            <>
-              <span className="mx-2 text-[var(--nn-line)]">·</span>
-              <span className="font-mono-num text-xs text-[var(--nn-soft)]">
-                آخرین دریافت: {formatTehranDateTime(lastSuccessfulFetch)}
-              </span>
-            </>
-          )}
-        </p>
+      <section className="pt-1">
+        <div className="relative overflow-hidden rounded-[14px] glass-hero px-5 py-5 sm:px-7 sm:py-6">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-12 -right-12 h-36 w-56 rounded-full bg-[#f89640]/15 blur-2xl"
+          />
+          <div className="relative">
+            <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[var(--nn-cream)] text-balance">
+              نمای لحظه‌ای بازار طلا
+            </h1>
+            <p className="text-xs sm:text-sm text-[var(--nn-mid)] mt-2 leading-6 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span>قیمت‌های واقعی تاییدشده پس از اعتبارسنجی فنی</span>
+              {lastSuccessfulFetch && (
+                <>
+                  <span className="text-[var(--nn-line)]" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-mono-num text-xs text-[var(--nn-soft)]">
+                    آخرین دریافت: {formatTehranDateTime(lastSuccessfulFetch)}
+                  </span>
+                </>
+              )}
+            </p>
+          </div>
+        </div>
       </section>
 
       {/* 3 Market Price Cards */}

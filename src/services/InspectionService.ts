@@ -1,3 +1,4 @@
+import {AuxiliaryAiClient} from '../ai/AuxiliaryAiClient.ts';
 import {GeminiClientManager} from '../ai/GeminiClient.ts';
 import {GeminiInspector, type InspectorFeedTelemetry} from '../ai/GeminiInspector.ts';
 import {InspectionRepository} from '../database/InspectionRepository.ts';
@@ -135,7 +136,7 @@ export const InspectionService = {
     const latest = InspectionRepository.getLatest();
     const counts = PriceRepository.getCountsByValidationStatus();
     const dailyLimit = GeminiClientManager.getDailyLimit();
-    const dailyUsed = InspectionRepository.countToday();
+    const dailyUsed = InspectionRepository.countGeminiToday();
 
     return {
       enabled: GeminiClientManager.isEnabled(),
@@ -148,6 +149,10 @@ export const InspectionService = {
       inspectionIntervalSeconds: this.getInspectionIntervalSeconds(),
       lastInspectionAt: latest?.checked_at ?? null,
       lastError: GeminiClientManager.lastError,
+      auxiliaryConfigured: AuxiliaryAiClient.isKeyConfigured(),
+      auxiliaryModelName: AuxiliaryAiClient.getModelName(),
+      auxiliaryLastUsedAt: AuxiliaryAiClient.lastUsedAt,
+      auxiliaryLastError: AuxiliaryAiClient.lastError,
       latestInspection: latest,
       recordCounts: counts,
     };

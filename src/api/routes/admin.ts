@@ -1,4 +1,5 @@
 import {Router} from 'express';
+import {AuxiliaryAiClient} from '../../ai/AuxiliaryAiClient.ts';
 import {GeminiClientManager} from '../../ai/GeminiClient.ts';
 import {InspectionRepository} from '../../database/InspectionRepository.ts';
 import {PriceRepository} from '../../database/PriceRepository.ts';
@@ -109,9 +110,13 @@ adminRouter.get('/overview', (_req, res) => {
       allowedModels: GeminiClientManager.getAllowedModels(),
       modelVerified: GeminiClientManager.modelVerified,
       dailyLimit: GeminiClientManager.getDailyLimit(),
-      dailyUsed: InspectionRepository.countToday(),
+      dailyUsed: InspectionRepository.countGeminiToday(),
       inspectionIntervalSeconds: InspectionService.getInspectionIntervalSeconds(),
       lastError: GeminiClientManager.lastError,
+      auxiliaryConfigured: AuxiliaryAiClient.isKeyConfigured(),
+      auxiliaryModelName: AuxiliaryAiClient.getModelName(),
+      auxiliaryLastUsedAt: AuxiliaryAiClient.lastUsedAt,
+      auxiliaryLastError: AuxiliaryAiClient.lastError,
     },
     settings,
     counts,
@@ -128,10 +133,10 @@ adminRouter.put('/settings', async (req, res) => {
 
   if (body.refresh_interval_seconds !== undefined) {
     const sec = Number(body.refresh_interval_seconds);
-    if (!Number.isFinite(sec) || sec < 60 || sec > 3600) {
+    if (!Number.isFinite(sec) || sec < 20 || sec > 3600) {
       res.status(400).json({
         ok: false,
-        error: 'فاصله بروزرسانی باید بین ۶۰ تا ۳۶۰۰ ثانیه باشد.',
+        error: 'فاصله بروزرسانی باید بین ۲۰ تا ۳۶۰۰ ثانیه باشد.',
       });
       return;
     }
@@ -153,10 +158,10 @@ adminRouter.put('/settings', async (req, res) => {
 
   if (body.auxiliary_interval_seconds !== undefined) {
     const sec = Number(body.auxiliary_interval_seconds);
-    if (!Number.isFinite(sec) || sec < 30 || sec > 3600) {
+    if (!Number.isFinite(sec) || sec < 20 || sec > 3600) {
       res.status(400).json({
         ok: false,
-        error: 'فاصله بررسی منبع کمکی طلاسنج باید بین ۳۰ تا ۳۶۰۰ ثانیه باشد.',
+        error: 'فاصله بررسی منبع کمکی طلاسنج باید بین ۲۰ تا ۳۶۰۰ ثانیه باشد.',
       });
       return;
     }

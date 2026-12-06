@@ -4,8 +4,13 @@ import {InspectionRepository} from '../database/InspectionRepository.ts';
 import {PriceRepository} from '../database/PriceRepository.ts';
 import {SystemRepository} from '../database/SystemRepository.ts';
 import type {InspectionResult, PriceRecord} from '../types/market.ts';
+import {AuxiliaryAiClient} from './AuxiliaryAiClient.ts';
 import {GeminiClientManager} from './GeminiClient.ts';
-import {buildInspectorPrompt, INSPECTOR_SYSTEM_INSTRUCTION} from './GeminiPrompt.ts';
+import {
+  AUXILIARY_INSPECTOR_SYSTEM_INSTRUCTION,
+  buildInspectorPrompt,
+  INSPECTOR_SYSTEM_INSTRUCTION,
+} from './GeminiPrompt.ts';
 import {
   GEMINI_INSPECTION_RESPONSE_SCHEMA,
   validateInspectionPayload,
@@ -47,7 +52,10 @@ export const GeminiInspector = {
       return {result: null, skippedReason: 'GEMINI_DISABLED'};
     }
 
-    if (!GeminiClientManager.isKeyConfigured()) {
+    const geminiKeyReady = GeminiClientManager.isKeyConfigured();
+    const auxiliaryKeyReady = AuxiliaryAiClient.isKeyConfigured();
+
+    if (!geminiKeyReady && !auxiliaryKeyReady) {
       return {result: null, skippedReason: 'GEMINI_KEY_MISSING'};
     }
 
@@ -60,8 +68,10 @@ export const GeminiInspector = {
     }
 
     const dailyLimit = GeminiClientManager.getDailyLimit();
-    const dailyUsed = InspectionRepository.countToday();
-    if (dailyUsed >= dailyLimit) {
+    const geminiDailyUsed = InspectionRepository.countGeminiToday();
+    const geminiDailyLimitReached = geminiDailyUsed >= dailyLimit;
+
+    if (geminiDailyLimitReached && !auxiliaryKeyReady) {
       SystemRepository.log(
         'gemini',
         'WARN',
@@ -77,13 +87,10 @@ export const GeminiInspector = {
     }
 
     const run = async (): Promise<InspectionResult | null> => {
-      const ai = GeminiClientManager.getClient();
-      if (!ai) return null;
-
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const currentIds = new Set(records.map((r) => r.id));
-      const modelName = GeminiClientManager.getConfiguredModel();
+      const geminiModelName = GeminiClientManager.getConfiguredModel();
       const recentHistory = [
         ...PriceRepository.getApprovedHistory(
           'gold_18k',
@@ -145,51 +152,116 @@ export const GeminiInspector = {
         nowIso,
       });
 
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: {
-          abortSignal: AbortSignal.timeout(45000),
-          systemInstruction: INSPECTOR_SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: GEMINI_INSPECTION_RESPONSE_SCHEMA,
-          thinkingConfig: {thinkingLevel: ThinkingLevel.LOW},
-        },
-      });
+      const runWithAuxiliary = async (reason: string): Promise<InspectionResult> => {
+        SystemRepository.log(
+          'auxiliary_ai',
+          'WARN',
+          `ارجاع بازرسی هوشمند به ایجینت کمکی (${AuxiliaryAiClient.getModelName()}) به دلیل: ${reason}`
+        );
 
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        throw new Error('EMPTY_GEMINI_RESPONSE');
+        const auxRes = await AuxiliaryAiClient.generateJson({
+          systemInstruction: AUXILIARY_INSPECTOR_SYSTEM_INSTRUCTION,
+          userPrompt: prompt,
+          timeoutMs: 45000,
+        });
+
+        const validated = validateInspectionPayload(
+          auxRes.parsed,
+          auxRes.modelName,
+          records[0]?.id ?? null
+        );
+        if (!validated) {
+          throw new Error('AUXILIARY_SCHEMA_VALIDATION_FAILED');
+        }
+
+        const saved = InspectionRepository.save(validated, batchKey);
+
+        for (const rec of records) {
+          const check = validated.checks.find((c) => c.price_type === rec.asset_type);
+          const insStatus = check?.status ?? validated.overall_status;
+          PriceRepository.updateInspectionStatus(rec.id, insStatus);
+        }
+
+        SystemRepository.log(
+          'auxiliary_ai',
+          'INFO',
+          `بازرسی هوشمند با ایجینت کمکی (${auxRes.modelName}) انجام شد: ${validated.overall_status} (اطمینان: ${validated.confidence}٪)`
+        );
+        return saved;
+      };
+
+      const ai = geminiKeyReady && !geminiDailyLimitReached ? GeminiClientManager.getClient() : null;
+
+      if (!ai) {
+        if (!auxiliaryKeyReady) return null;
+        const reason = !geminiKeyReady
+          ? 'تنظیم نشدن کلید Gemini'
+          : `تکمیل سهمیه روزانه Gemini (${geminiDailyUsed}/${dailyLimit})`;
+        GeminiClientManager.lastError = reason;
+        return runWithAuxiliary(reason);
       }
 
-      let parsedJson: unknown;
       try {
-        parsedJson = JSON.parse(rawText);
-      } catch {
-        throw new Error('MALFORMED_GEMINI_JSON');
+        const response = await ai.models.generateContent({
+          model: geminiModelName,
+          contents: prompt,
+          config: {
+            abortSignal: AbortSignal.timeout(45000),
+            systemInstruction: INSPECTOR_SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            responseSchema: GEMINI_INSPECTION_RESPONSE_SCHEMA,
+            thinkingConfig: {thinkingLevel: ThinkingLevel.LOW},
+          },
+        });
+
+        const rawText = (response.text ?? '').trim();
+        if (!rawText) {
+          throw new Error('EMPTY_GEMINI_RESPONSE');
+        }
+
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch {
+          throw new Error('MALFORMED_GEMINI_JSON');
+        }
+
+        const validated = validateInspectionPayload(
+          parsedJson,
+          geminiModelName,
+          records[0]?.id ?? null
+        );
+        if (!validated) {
+          throw new Error('GEMINI_SCHEMA_VALIDATION_FAILED');
+        }
+
+        const saved = InspectionRepository.save(validated, batchKey);
+
+        // Record inspection_status per asset check WITHOUT ever modifying numeric price values
+        for (const rec of records) {
+          const check = validated.checks.find((c) => c.price_type === rec.asset_type);
+          const insStatus = check?.status ?? validated.overall_status;
+          PriceRepository.updateInspectionStatus(rec.id, insStatus);
+        }
+
+        GeminiClientManager.lastError = null;
+        SystemRepository.log(
+          'gemini',
+          'INFO',
+          `بازرسی هوشمند با مدل ${geminiModelName} انجام شد: ${validated.overall_status} (اطمینان: ${validated.confidence}٪)`
+        );
+        return saved;
+      } catch (geminiErr) {
+        const geminiMsg =
+          geminiErr instanceof Error ? geminiErr.message : 'GEMINI_INSPECTION_FAILED';
+        GeminiClientManager.lastError = geminiMsg;
+        SystemRepository.log('gemini', 'WARN', `خطای بازرسی Gemini: ${geminiMsg}`);
+
+        if (auxiliaryKeyReady && AuxiliaryAiClient.isGeminiLimitOrUnavailableError(geminiErr)) {
+          return runWithAuxiliary(`محدودیت یا در دسترس نبودن Gemini (${geminiMsg})`);
+        }
+        throw geminiErr;
       }
-
-      const validated = validateInspectionPayload(parsedJson, modelName, records[0]?.id ?? null);
-      if (!validated) {
-        throw new Error('GEMINI_SCHEMA_VALIDATION_FAILED');
-      }
-
-      const saved = InspectionRepository.save(validated, batchKey);
-
-      // Record inspection_status per asset check WITHOUT ever modifying numeric price values
-      for (const rec of records) {
-        const check = validated.checks.find((c) => c.price_type === rec.asset_type);
-        const insStatus = check?.status ?? validated.overall_status;
-        PriceRepository.updateInspectionStatus(rec.id, insStatus);
-      }
-
-      GeminiClientManager.lastError = null;
-      SystemRepository.log(
-        'gemini',
-        'INFO',
-        `بازرسی هوشمند با مدل ${modelName} انجام شد: ${validated.overall_status} (اطمینان: ${validated.confidence}٪)`
-      );
-      return saved;
     };
 
     try {
@@ -198,8 +270,7 @@ export const GeminiInspector = {
       return {result};
     } catch (err) {
       const message = err instanceof Error ? err.message : 'GEMINI_INSPECTION_FAILED';
-      GeminiClientManager.lastError = message;
-      SystemRepository.log('gemini', 'ERROR', `خطای بازرسی Gemini: ${message}`);
+      SystemRepository.log('gemini', 'ERROR', `خطای بازرسی هوشمند: ${message}`);
       return {result: null, error: message};
     } finally {
       activeInspectionPromise = null;

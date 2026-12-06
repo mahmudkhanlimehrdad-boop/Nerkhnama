@@ -1,4 +1,5 @@
 import {ThinkingLevel} from '@google/genai';
+import {AuxiliaryAiClient} from '../ai/AuxiliaryAiClient.ts';
 import {GeminiClientManager} from '../ai/GeminiClient.ts';
 import {ASSISTANT_SYSTEM_INSTRUCTION} from '../ai/GeminiPrompt.ts';
 import {InspectionRepository} from '../database/InspectionRepository.ts';
@@ -55,6 +56,8 @@ export const AssistantService = {
   async ask(question: string): Promise<{
     answer: string;
     modelName: string;
+    provider?: 'gemini' | 'experiential';
+    fallbackUsed?: boolean;
     groundedAt: string;
     error?: string;
   }> {
@@ -77,7 +80,8 @@ export const AssistantService = {
     }
 
     const ai = GeminiClientManager.getClient();
-    if (!ai) {
+    const auxiliaryReady = AuxiliaryAiClient.isKeyConfigured();
+    if (!ai && !auxiliaryReady) {
       return {
         answer: 'سرویس هوش مصنوعی در حال حاضر متصل نیست (کلید API تنظیم نشده است).',
         modelName: GeminiClientManager.getConfiguredModel(),
@@ -156,11 +160,49 @@ export const AssistantService = {
         : null,
     };
 
-    const modelName = GeminiClientManager.getConfiguredModel();
+    const userPrompt = `داده‌های واقعی ثبت‌شده در سیستم نرخ‌نما:\n${JSON.stringify(dbContext, null, 2)}\n\nپرسش کاربر:\n${trimmed}`;
+    const geminiModelName = GeminiClientManager.getConfiguredModel();
+
+    const askWithAuxiliary = async (reason: string) => {
+      SystemRepository.log(
+        'auxiliary_ai',
+        'WARN',
+        `ارجاع دستیار هوشمند به ایجینت کمکی (${AuxiliaryAiClient.getModelName()}) به دلیل: ${reason}`
+      );
+      const auxRes = await AuxiliaryAiClient.generateText({
+        systemInstruction: ASSISTANT_SYSTEM_INSTRUCTION,
+        userPrompt,
+        timeoutMs: 25000,
+        temperature: 0.2,
+      });
+      return {
+        answer: auxRes.text,
+        modelName: auxRes.modelName,
+        provider: 'experiential' as const,
+        fallbackUsed: true,
+        groundedAt: new Date().toISOString(),
+      };
+    };
+
+    if (!ai) {
+      try {
+        return await askWithAuxiliary('تنظیم نشدن کلید Gemini');
+      } catch (auxErr) {
+        const msg = auxErr instanceof Error ? auxErr.message : 'ASSISTANT_ERROR';
+        SystemRepository.log('assistant', 'ERROR', `خطا در ایجینت کمکی دستیار: ${msg}`);
+        return {
+          answer: 'در حال حاضر امکان پاسخ‌گویی توسط دستیار هوشمند وجود ندارد. لطفاً کمی بعد دوباره تلاش کنید.',
+          modelName: AuxiliaryAiClient.getModelName(),
+          groundedAt: new Date().toISOString(),
+          error: msg,
+        };
+      }
+    }
+
     try {
       const response = await ai.models.generateContent({
-        model: modelName,
-        contents: `داده‌های واقعی ثبت‌شده در سیستم نرخ‌نما:\n${JSON.stringify(dbContext, null, 2)}\n\nپرسش کاربر:\n${trimmed}`,
+        model: geminiModelName,
+        contents: userPrompt,
         config: {
           abortSignal: AbortSignal.timeout(25000),
           systemInstruction: ASSISTANT_SYSTEM_INSTRUCTION,
@@ -170,9 +212,12 @@ export const AssistantService = {
 
       const answer = (response.text ?? '').trim();
       if (!answer) {
+        if (auxiliaryReady) {
+          return await askWithAuxiliary('پاسخ خالی از Gemini');
+        }
         return {
           answer: 'پاسخی از سرویس هوش مصنوعی دریافت نشد.',
-          modelName,
+          modelName: geminiModelName,
           groundedAt: new Date().toISOString(),
           error: 'EMPTY_RESPONSE',
         };
@@ -180,15 +225,34 @@ export const AssistantService = {
 
       return {
         answer,
-        modelName,
+        modelName: geminiModelName,
+        provider: 'gemini',
+        fallbackUsed: false,
         groundedAt: new Date().toISOString(),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ASSISTANT_ERROR';
-      SystemRepository.log('assistant', 'ERROR', `خطا در دستیار فارسی: ${msg}`);
+      GeminiClientManager.lastError = msg;
+      SystemRepository.log('assistant', 'WARN', `خطا در دستیار Gemini: ${msg}`);
+
+      if (auxiliaryReady && AuxiliaryAiClient.isGeminiLimitOrUnavailableError(err)) {
+        try {
+          return await askWithAuxiliary(msg);
+        } catch (auxErr) {
+          const auxMsg = auxErr instanceof Error ? auxErr.message : 'AUXILIARY_ASSISTANT_ERROR';
+          SystemRepository.log('assistant', 'ERROR', `خطا در ایجینت کمکی دستیار: ${auxMsg}`);
+          return {
+            answer: 'در حال حاضر امکان پاسخ‌گویی توسط دستیار هوشمند وجود ندارد. لطفاً کمی بعد دوباره تلاش کنید.',
+            modelName: AuxiliaryAiClient.getModelName(),
+            groundedAt: new Date().toISOString(),
+            error: auxMsg,
+          };
+        }
+      }
+
       return {
         answer: 'در حال حاضر امکان پاسخ‌گویی توسط دستیار هوشمند وجود ندارد. لطفاً کمی بعد دوباره تلاش کنید.',
-        modelName,
+        modelName: geminiModelName,
         groundedAt: new Date().toISOString(),
         error: msg,
       };

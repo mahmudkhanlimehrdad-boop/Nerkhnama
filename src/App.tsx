@@ -248,14 +248,14 @@ export default function App() {
     }
   }, [fetchLatestFromServer, showToast]);
 
-  // Initial load + 30s frontend poll + instant refresh upon reconnecting online
+  // Initial load + 20s frontend poll + instant refresh upon reconnecting online
   useEffect(() => {
     void fetchLatestFromServer();
     const timer = setInterval(() => {
       if (navigator.onLine) {
         void fetchLatestFromServer();
       }
-    }, 30000);
+    }, 20000);
     return () => clearInterval(timer);
   }, [fetchLatestFromServer]);
 

@@ -17,7 +17,7 @@ aiRouter.get('/status', requireAdmin, (_req, res) => {
   res.json({
     ok: true,
     enabled: status.enabled,
-    available: status.enabled && status.keyConfigured,
+    available: status.enabled && (status.keyConfigured || status.auxiliaryConfigured),
     modelName: status.modelName,
     modelVerified: status.modelVerified,
     dailyLimit: status.dailyLimit,
@@ -25,6 +25,10 @@ aiRouter.get('/status', requireAdmin, (_req, res) => {
     inspectionIntervalSeconds: status.inspectionIntervalSeconds,
     lastInspectionAt: status.lastInspectionAt,
     lastError: status.lastError,
+    auxiliaryConfigured: status.auxiliaryConfigured,
+    auxiliaryModelName: status.auxiliaryModelName,
+    auxiliaryLastUsedAt: status.auxiliaryLastUsedAt,
+    auxiliaryLastError: status.auxiliaryLastError,
     latestInspection: status.latestInspection,
     recordCounts: status.recordCounts,
   });

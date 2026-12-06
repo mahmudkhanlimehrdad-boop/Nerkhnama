@@ -79,19 +79,23 @@ export function validateInspectionPayload(
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
 
-  if (
-    typeof obj.overall_status !== 'string' ||
-    !VALID_STATUSES.includes(obj.overall_status as ValidationStatus)
-  ) {
+  const normalizedOverallStatus =
+    typeof obj.overall_status === 'string'
+      ? (obj.overall_status.trim().toUpperCase() as ValidationStatus)
+      : ('' as ValidationStatus);
+
+  if (!VALID_STATUSES.includes(normalizedOverallStatus)) {
     return null;
   }
 
-  if (
-    typeof obj.confidence !== 'number' ||
-    !Number.isFinite(obj.confidence) ||
-    obj.confidence < 0 ||
-    obj.confidence > 100
-  ) {
+  const parsedConfidence =
+    typeof obj.confidence === 'number'
+      ? obj.confidence
+      : typeof obj.confidence === 'string' && obj.confidence.trim()
+      ? Number(obj.confidence.trim())
+      : Number.NaN;
+
+  if (!Number.isFinite(parsedConfidence) || parsedConfidence < 0 || parsedConfidence > 100) {
     return null;
   }
 
@@ -107,21 +111,26 @@ export function validateInspectionPayload(
   for (const item of obj.checks) {
     if (!item || typeof item !== 'object') return null;
     const c = item as Record<string, unknown>;
-    if (
-      typeof c.price_type !== 'string' ||
-      !VALID_ASSET_TYPES.includes(c.price_type as AssetType)
-    ) {
+    const normalizedAssetType =
+      typeof c.price_type === 'string'
+        ? (c.price_type.trim().toLowerCase() as AssetType)
+        : ('' as AssetType);
+    if (!VALID_ASSET_TYPES.includes(normalizedAssetType)) {
       return null;
     }
-    if (typeof c.status !== 'string' || !VALID_STATUSES.includes(c.status as ValidationStatus)) {
+    const normalizedCheckStatus =
+      typeof c.status === 'string'
+        ? (c.status.trim().toUpperCase() as ValidationStatus)
+        : ('' as ValidationStatus);
+    if (!VALID_STATUSES.includes(normalizedCheckStatus)) {
       return null;
     }
     if (typeof c.explanation !== 'string' || !c.explanation.trim()) {
       return null;
     }
     normalizedChecks.push({
-      price_type: c.price_type as AssetType,
-      status: c.status as ValidationStatus,
+      price_type: normalizedAssetType,
+      status: normalizedCheckStatus,
       issue: typeof c.issue === 'string' && c.issue.trim() ? c.issue.trim() : null,
       explanation: c.explanation.trim(),
     });
@@ -142,8 +151,8 @@ export function validateInspectionPayload(
 
   return {
     price_id: primaryPriceId,
-    overall_status: obj.overall_status as ValidationStatus,
-    confidence: Math.round(obj.confidence),
+    overall_status: normalizedOverallStatus,
+    confidence: Math.round(parsedConfidence),
     summary: obj.summary.trim(),
     checks: normalizedChecks,
     anomalies,

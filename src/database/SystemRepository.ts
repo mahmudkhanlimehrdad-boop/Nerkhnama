@@ -2,9 +2,9 @@ import type {SystemLogEntry} from '../types/market.ts';
 import {getDatabase} from './Database.ts';
 
 const DEFAULT_SETTINGS: Record<string, string> = {
-  refresh_interval_seconds: '120',
+  refresh_interval_seconds: '20',
   secondary_interval_seconds: '1800',
-  auxiliary_interval_seconds: '120',
+  auxiliary_interval_seconds: '20',
   inspection_interval_seconds: '300',
   gemini_enabled: 'true',
   gemini_model: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',

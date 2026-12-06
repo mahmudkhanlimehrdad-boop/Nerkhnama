@@ -145,6 +145,10 @@ export interface ServiceStatusSummary {
     inspectionIntervalSeconds: number;
     lastInspectionAt: string | null;
     lastError: string | null;
+    auxiliaryConfigured?: boolean;
+    auxiliaryModelName?: string;
+    auxiliaryLastUsedAt?: string | null;
+    auxiliaryLastError?: string | null;
   };
   database: {
     connected: boolean;

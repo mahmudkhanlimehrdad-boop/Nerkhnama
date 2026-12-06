@@ -71,6 +71,10 @@ interface AdminOverview {
     dailyUsed: number;
     inspectionIntervalSeconds: number;
     lastError: string | null;
+    auxiliaryConfigured?: boolean;
+    auxiliaryModelName?: string;
+    auxiliaryLastUsedAt?: string | null;
+    auxiliaryLastError?: string | null;
   };
   settings: Record<string, string>;
   counts: {approved: number; review: number; rejected: number};
@@ -111,9 +115,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     'overview' | 'inspector' | 'status' | 'review' | 'rejected' | 'history' | 'logs'
   >('overview');
 
-  const [refreshInterval, setRefreshInterval] = useState('120');
+  const [refreshInterval, setRefreshInterval] = useState('20');
   const [secondaryInterval, setSecondaryInterval] = useState('1800');
-  const [auxiliaryInterval, setAuxiliaryInterval] = useState('120');
+  const [auxiliaryInterval, setAuxiliaryInterval] = useState('20');
   const [inspectionInterval, setInspectionInterval] = useState('300');
   const [geminiEnabled, setGeminiEnabled] = useState(true);
   const [geminiModel, setGeminiModel] = useState('gemini-4-hydrogen');
@@ -154,9 +158,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       const json = (await res.json()) as AdminOverview & {ok: boolean};
       if (json.ok) {
         setOverview(json);
-        setRefreshInterval(json.settings.refresh_interval_seconds || '120');
+        setRefreshInterval(json.settings.refresh_interval_seconds || '20');
         setSecondaryInterval(json.settings.secondary_interval_seconds || '1800');
-        setAuxiliaryInterval(json.settings.auxiliary_interval_seconds || '120');
+        setAuxiliaryInterval(json.settings.auxiliary_interval_seconds || '20');
         setInspectionInterval(json.settings.inspection_interval_seconds || '300');
         setGeminiEnabled(json.settings.gemini_enabled !== 'false');
         setGeminiModel(json.settings.gemini_model || json.aiService.modelName);
@@ -569,6 +573,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     </span>
                   </div>
                   <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                    <span className="text-[var(--nn-mid)]">ایجینت کمکی (هنگام محدودیت Gemini):</span>
+                    <span className="font-mono-num text-[var(--nn-soft)]">
+                      {overview.aiService.auxiliaryConfigured ? 'کلید تنظیم‌شده' : 'کلید موجود نیست'} ·{' '}
+                      {overview.aiService.auxiliaryModelName || 'experiential-small-model'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
                     <span className="text-[var(--nn-mid)]">دوره بازرسی خودکار هوش مصنوعی:</span>
                     <span className="font-mono-num text-[var(--nn-soft)]">
                       هر {toPersianDigits(Math.round(overview.aiService.inspectionIntervalSeconds / 60))} دقیقه ({toPersianDigits(overview.aiService.inspectionIntervalSeconds)} ثانیه)
@@ -602,8 +613,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       onChange={(e) => setRefreshInterval(e.target.value)}
                       className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
                     >
-                      <option value="60">۶۰ ثانیه (حداقل مجاز کش)</option>
-                      <option value="120">۱۲۰ ثانیه (پیش‌فرض بهینه)</option>
+                      <option value="20">۲۰ ثانیه (بروزرسانی زنده طلاسنج - پیش‌فرض)</option>
+                      <option value="60">۶۰ ثانیه (هر ۱ دقیقه)</option>
+                      <option value="120">۱۲۰ ثانیه (هر ۲ دقیقه)</option>
                       <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
                       <option value="600">۶۰۰ ثانیه (۱۰ دقیقه)</option>
                     </select>
@@ -682,8 +694,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       onChange={(e) => setAuxiliaryInterval(e.target.value)}
                       className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
                     >
-                      <option value="60">۶۰ ثانیه (تازه‌سازی سریع)</option>
-                      <option value="120">۱۲۰ ثانیه (۲ دقیقه - پیش‌فرض)</option>
+                      <option value="20">۲۰ ثانیه (همگام با طلاسنج - پیش‌فرض)</option>
+                      <option value="60">۶۰ ثانیه (هر ۱ دقیقه)</option>
+                      <option value="120">۱۲۰ ثانیه (۲ دقیقه)</option>
                       <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
                       <option value="600">۶۰۰ ثانیه (۱۰ دقیقه)</option>
                     </select>

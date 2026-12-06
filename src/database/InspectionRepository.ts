@@ -91,4 +91,15 @@ export const InspectionRepository = {
       .get(`${todayPrefix}%`) as {cnt: number} | undefined;
     return row?.cnt ?? 0;
   },
+
+  countGeminiToday(): number {
+    const db = getDatabase();
+    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const row = db
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM inspections WHERE checked_at LIKE ? AND model_name LIKE 'gemini%'"
+      )
+      .get(`${todayPrefix}%`) as {cnt: number} | undefined;
+    return row?.cnt ?? 0;
+  },
 };
