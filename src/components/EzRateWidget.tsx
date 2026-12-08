@@ -1,7 +1,6 @@
 import React, {useEffect, useRef} from 'react';
 
 const EZRATE_SCRIPT_SRC = 'https://ezrate.me/widget.js';
-const MARQUEE_DURATION = '280s';
 
 declare global {
   interface Window {
@@ -20,29 +19,55 @@ export const EzRateWidget: React.FC<EzRateWidgetProps> = ({widgetId, className =
   const hostRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const applySlowMarquee = () => {
-      const host = hostRef.current;
-      if (!host) return;
-      const tracks = host.querySelectorAll<HTMLElement>('.ezw-mqt');
-      tracks.forEach((track) => {
-        track.style.setProperty('animation-duration', MARQUEE_DURATION, 'important');
+    const host = hostRef.current;
+    if (!host) return;
+
+    const applyWidgetAdjustments = () => {
+      const targetTheme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
+      host.querySelectorAll<HTMLElement>('.ezw').forEach((ezw) => {
+        if (ezw.getAttribute('data-theme') !== targetTheme) {
+          ezw.setAttribute('data-theme', targetTheme);
+        }
+      });
+
+      // Guarantee no marquee motion even if an animated track ever renders
+      host.querySelectorAll<HTMLElement>('.ezw-mqt').forEach((track) => {
+        track.style.setProperty('animation', 'none', 'important');
+        track.style.setProperty('transform', 'none', 'important');
+        if (typeof track.getAnimations === 'function') {
+          try {
+            track.getAnimations().forEach((anim) => anim.cancel());
+          } catch {
+            // Ignore cancel errors on detached nodes
+          }
+        }
       });
     };
 
-    applySlowMarquee();
+    applyWidgetAdjustments();
+
     let observer: MutationObserver | null = null;
-    if (hostRef.current && typeof MutationObserver !== 'undefined') {
+    let themeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
       observer = new MutationObserver(() => {
-        applySlowMarquee();
+        applyWidgetAdjustments();
       });
-      observer.observe(hostRef.current, {childList: true, subtree: true});
+      observer.observe(host, {childList: true, subtree: true});
+
+      themeObserver = new MutationObserver(() => {
+        applyWidgetAdjustments();
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
     }
 
     const triggerScan = () => {
       if (window.EZRateWidgets?.scan) {
         window.EZRateWidgets.scan();
       }
-      applySlowMarquee();
+      applyWidgetAdjustments();
     };
 
     const existingScript = document.querySelector<HTMLScriptElement>(
@@ -54,6 +79,7 @@ export const EzRateWidget: React.FC<EzRateWidgetProps> = ({widgetId, className =
       existingScript.addEventListener('load', triggerScan);
       return () => {
         observer?.disconnect();
+        themeObserver?.disconnect();
         existingScript.removeEventListener('load', triggerScan);
       };
     }
@@ -66,6 +92,7 @@ export const EzRateWidget: React.FC<EzRateWidgetProps> = ({widgetId, className =
 
     return () => {
       observer?.disconnect();
+      themeObserver?.disconnect();
       script.removeEventListener('load', triggerScan);
     };
   }, [widgetId]);

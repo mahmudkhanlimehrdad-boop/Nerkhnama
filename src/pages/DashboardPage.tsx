@@ -163,9 +163,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         />
       </section>
 
-      {/* EZRate Moving Ticker Widget (below price cards) */}
+      {/* EZRate Bar Widget (below price cards) */}
       <section aria-label="نوار نرخ‌های لحظه‌ای EZRate">
-        <EzRateWidget widgetId="jkn0kuz8wsiu" />
+        <EzRateWidget widgetId="kbnwkw31lr4k" />
       </section>
 
       {/* Real Price Chart */}

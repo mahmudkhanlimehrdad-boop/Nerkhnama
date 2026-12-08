@@ -322,7 +322,7 @@ export default function App() {
                 </p>
               </div>
               <PriceChartSection />
-              <EzRateWidget widgetId="jkn0kuz8wsiu" />
+              <EzRateWidget widgetId="kbnwkw31lr4k" />
             </div>
           ) : route === '/assistant' ? (
             <AssistantPage />

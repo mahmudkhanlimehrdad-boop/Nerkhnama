@@ -170,16 +170,29 @@
   overflow: hidden;
 }
 
-/* Smooth, very slow reading speed for EZRate marquee ticker widget */
+/* Keep EZRate widgets completely stationary and cleanly wrapped inside glass panels */
 body .ezrate-widget .ezw .ezw-mqt,
-body .ezrate-widget .ezw[dir='rtl'] .ezw-mqt {
-  animation-duration: 280s !important;
+body .ezrate-widget .ezw[dir='rtl'] .ezw-mqt,
+body .ezrate-widget .ezw[dir='ltr'] .ezw-mqt {
+  animation: none !important;
+  transform: none !important;
+}
+
+body .ezrate-widget .ezw .ezw-row {
+  height: auto !important;
+  min-height: 42px;
+  padding: 8px 14px !important;
+  flex-wrap: wrap !important;
+  justify-content: space-between;
+  gap: 10px 18px !important;
+  overflow-x: visible !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after,
   body .ezrate-widget .ezw .ezw-mqt,
-  body .ezrate-widget .ezw[dir='rtl'] .ezw-mqt {
+  body .ezrate-widget .ezw[dir='rtl'] .ezw-mqt,
+  body .ezrate-widget .ezw[dir='ltr'] .ezw-mqt {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
