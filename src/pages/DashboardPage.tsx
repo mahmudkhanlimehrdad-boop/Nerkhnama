@@ -1,5 +1,6 @@
 import {AlertTriangle, Bell, BellRing, WifiOff} from 'lucide-react';
 import React from 'react';
+import {EzRateWidget} from '../components/EzRateWidget.tsx';
 import {FaqSection} from '../components/FaqSection.tsx';
 import {PriceCard} from '../components/PriceCard.tsx';
 import {PriceChartSection} from '../components/PriceChartSection.tsx';
@@ -109,10 +110,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           />
           <div className="relative">
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[var(--nn-cream)] text-balance">
-              نمای لحظه‌ای بازار طلا
+              {isOnline && serviceAvailable && !staleWarning
+                ? 'نمای لحظه‌ای بازار طلا'
+                : 'نمای بازار طلا (آخرین نرخ‌های معتبر)'}
             </h1>
             <p className="text-xs sm:text-sm text-[var(--nn-mid)] mt-2 leading-6 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>قیمت‌های واقعی تاییدشده پس از اعتبارسنجی فنی</span>
+              <span>
+                {isOnline && serviceAvailable && !staleWarning
+                  ? 'قیمت‌های واقعی تاییدشده پس از اعتبارسنجی فنی'
+                  : 'نمایش آخرین نرخ‌های تاییدشده همراه با زمان واقعی دریافت از منبع'}
+              </span>
               {lastSuccessfulFetch && (
                 <>
                   <span className="text-[var(--nn-line)]" aria-hidden="true">
@@ -156,8 +163,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         />
       </section>
 
+      {/* EZRate Moving Ticker Widget (below price cards) */}
+      <section aria-label="نوار نرخ‌های لحظه‌ای EZRate">
+        <EzRateWidget widgetId="jkn0kuz8wsiu" />
+      </section>
+
       {/* Real Price Chart */}
       <PriceChartSection compact />
+
+      {/* EZRate Market Cards Widget (below charts) */}
+      <section aria-label="نرخ‌های تکمیلی EZRate">
+        <EzRateWidget widgetId="akziexnnuptq" />
+      </section>
 
       {/* User Notification Preferences */}
       <section className="rounded-[10px] glass-panel p-5 sm:p-6">

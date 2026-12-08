@@ -1,4 +1,4 @@
-import type {AssetType, RawProviderQuote} from '../types/market.ts';
+import type {AssetType, ProviderComparisonQuote, ProviderHealthStatus, RawProviderQuote} from '../types/market.ts';
 import type {PriceProvider, ProviderFetchResult, ProviderHistoryResult} from './PriceProvider.ts';
 
 interface NerkhAraRawItem {
@@ -40,6 +40,13 @@ interface NerkhAraHistoryResponse {
   points?: Array<[string, number]>;
 }
 
+export interface NerkhAraDiagnostics {
+  lastFetchAt: string | null;
+  lastSourceTimestamp: string | null;
+  lastError: string | null;
+  quotesMap: Partial<Record<AssetType, ProviderComparisonQuote>>;
+}
+
 const ASSET_MAP: Record<string, AssetType> = {
   'gold-18k': 'gold_18k',
   'gold-mesghal': 'gold_mesghal',
@@ -56,7 +63,6 @@ export function normalizeUtcTimestamp(ts: string | null | undefined): string | n
   if (!ts || typeof ts !== 'string') return null;
   const trimmed = ts.trim();
   if (!trimmed) return null;
-  // NerkhAra emits ISO timestamps without Z suffix (e.g. "2026-12-05T17:01:48") representing UTC
   const hasTz = /(Z|[+-]\d{2}:\d{2})$/i.test(trimmed);
   const normalized = hasTz ? trimmed : `${trimmed}Z`;
   const parsed = Date.parse(normalized);
@@ -71,7 +77,7 @@ function mapUnitToPersian(unit: string): string {
       return 'تومان';
     case 'IRR':
     case 'RIAL':
-      return 'ریال';
+      return 'تومان';
     case 'USD':
     case 'US DOLLAR':
       return 'دلار';
@@ -94,14 +100,23 @@ function parseItemToQuote(
   const assetType = ASSET_MAP[id];
   if (!assetType) return null;
 
-  const currency = typeof item.unit === 'string' && item.unit.trim() ? item.unit.trim().toUpperCase() : '';
+  const rawCurrency = typeof item.unit === 'string' && item.unit.trim() ? item.unit.trim().toUpperCase() : '';
+  const isDomesticIrr = assetType !== 'xau' && (rawCurrency === 'IRR' || rawCurrency === 'RIAL');
+  const divisor = isDomesticIrr ? 10 : 1;
+  const currency = isDomesticIrr ? 'IRT' : rawCurrency;
   const unit = currency ? mapUnitToPersian(currency) : '';
 
-  const referencePrice = toFiniteNumberOrNull(item.price);
-  const buyPrice = toFiniteNumberOrNull(item.buy_price);
-  const sellPrice = toFiniteNumberOrNull(item.sell_price);
+  const rawRef = toFiniteNumberOrNull(item.price);
+  const rawBuy = toFiniteNumberOrNull(item.buy_price);
+  const rawSell = toFiniteNumberOrNull(item.sell_price);
 
-  const hasIndependentBuySell = buyPrice !== null && sellPrice !== null;
+  const referencePrice = rawRef !== null ? (isDomesticIrr ? Math.round(rawRef / divisor) : rawRef) : null;
+  const buyPrice = rawBuy !== null ? (isDomesticIrr ? Math.round(rawBuy / divisor) : rawBuy) : null;
+  const sellPrice = rawSell !== null ? (isDomesticIrr ? Math.round(rawSell / divisor) : rawSell) : null;
+
+  const hasIndependentBuySell =
+    buyPrice !== null && sellPrice !== null && buyPrice > 0 && sellPrice > 0 && buyPrice <= sellPrice;
+
   const sourceTimestamp =
     normalizeUtcTimestamp(item.updated_utc) ??
     normalizeUtcTimestamp(item.as_of) ??
@@ -109,8 +124,8 @@ function parseItemToQuote(
 
   return {
     assetType,
-    buyPrice,
-    sellPrice,
+    buyPrice: hasIndependentBuySell ? buyPrice : null,
+    sellPrice: hasIndependentBuySell ? sellPrice : null,
     referencePrice,
     currency,
     unit,
@@ -128,11 +143,59 @@ function parseItemToQuote(
 
 export class NerkhAraProvider implements PriceProvider {
   readonly id = 'nerkhara';
-  readonly label = 'Primary Market Feed';
+  readonly label = 'نرخ‌آرا (NerkhAra)';
   private readonly baseUrl = 'https://nerkhara.com/api/v1';
+
+  private diagnostics: NerkhAraDiagnostics = {
+    lastFetchAt: null,
+    lastSourceTimestamp: null,
+    lastError: null,
+    quotesMap: {},
+  };
 
   isConfigured(): boolean {
     return true;
+  }
+
+  getStatus(enabled: boolean): ProviderHealthStatus {
+    if (!enabled) return 'DISABLED';
+    if (this.diagnostics.lastError) return 'OFFLINE';
+    const ts = this.diagnostics.lastSourceTimestamp || this.diagnostics.lastFetchAt;
+    if (!ts) return 'OFFLINE';
+    const ageMs = Date.now() - Date.parse(ts);
+    if (Number.isNaN(ageMs) || ageMs > 10 * 60 * 1000) return 'STALE';
+    return 'ONLINE';
+  }
+
+  getDiagnostics(): NerkhAraDiagnostics {
+    return {
+      ...this.diagnostics,
+      quotesMap: {...this.diagnostics.quotesMap},
+    };
+  }
+
+  private recordSuccessDiagnostics(quotes: RawProviderQuote[], fetchedAt: string): void {
+    const quotesMap: Partial<Record<AssetType, ProviderComparisonQuote>> = {};
+    let newestTs: string | null = null;
+    for (const q of quotes) {
+      if (q.sourceTimestamp && (!newestTs || q.sourceTimestamp > newestTs)) {
+        newestTs = q.sourceTimestamp;
+      }
+      quotesMap[q.assetType] = {
+        referencePrice: q.referencePrice,
+        buyPrice: q.buyPrice,
+        sellPrice: q.sellPrice,
+        currency: q.currency,
+        changePct: q.changePct,
+        sourceTimestamp: q.sourceTimestamp,
+      };
+    }
+    this.diagnostics = {
+      lastFetchAt: fetchedAt,
+      lastSourceTimestamp: newestTs,
+      lastError: null,
+      quotesMap,
+    };
   }
 
   private async fetchJson<T>(url: string): Promise<{status: number; data: T}> {
@@ -175,7 +238,6 @@ export class NerkhAraProvider implements PriceProvider {
         if (parsed) quotes.push(parsed);
       }
 
-      // If any target asset was missing from latest.json, attempt individual endpoint fallback
       const missingAssets = (['gold_18k', 'gold_mesghal', 'xau'] as AssetType[]).filter(
         (asset) => !quotes.some((q) => q.assetType === asset)
       );
@@ -191,9 +253,11 @@ export class NerkhAraProvider implements PriceProvider {
             if (parsed) quotes.push(parsed);
           }
         } catch {
-          // Partial missing asset handled downstream by ValidationService / PriceService
+          // Partial missing asset handled downstream
         }
       }
+
+      this.recordSuccessDiagnostics(quotes, fetchedAt);
 
       return {
         providerId: this.id,
@@ -203,7 +267,6 @@ export class NerkhAraProvider implements PriceProvider {
         httpStatus: status,
       };
     } catch (err) {
-      // Fallback: try individual endpoints if bulk endpoint failed
       const quotes: RawProviderQuote[] = [];
       let lastHttpStatus = 0;
       let lastError = err instanceof Error ? err.message : 'FETCH_ERROR';
@@ -224,6 +287,7 @@ export class NerkhAraProvider implements PriceProvider {
       }
 
       if (quotes.length > 0) {
+        this.recordSuccessDiagnostics(quotes, fetchedAt);
         return {
           providerId: this.id,
           providerLabel: this.label,
@@ -233,6 +297,7 @@ export class NerkhAraProvider implements PriceProvider {
         };
       }
 
+      this.diagnostics.lastError = lastError;
       return {
         providerId: this.id,
         providerLabel: this.label,

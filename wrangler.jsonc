@@ -1,0 +1,25 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "nerkhnama",
+  "main": "worker/index.ts",
+  "compatibility_date": "2025-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    "GEMINI_MODEL": "gemini-4-hydrogen",
+    "EXPERIENTIAL_MODEL": "experiential-small-model",
+    "EZRATE_API_BASE_URL": "https://api.ezrate.me/v1"
+  },
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+  // Optional: To persist admin margin settings across all Worker POPs globally,
+  // create a KV namespace (`npx wrangler kv namespace create NERKHNAMA_KV`) and uncomment below:
+  // "kv_namespaces": [
+  //   { "binding": "NERKHNAMA_KV", "id": "YOUR_KV_NAMESPACE_ID" }
+  // ]
+}

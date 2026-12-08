@@ -113,6 +113,18 @@ export const PriceRepository = {
     return row ?? null;
   },
 
+  getLatestApprovedByAssetAndSource(assetType: AssetType, source: string): PriceRecord | null {
+    const db = getDatabase();
+    const row = db
+      .prepare(
+        `SELECT * FROM prices
+         WHERE asset_type = ? AND source = ? AND validation_status = 'APPROVED'
+         ORDER BY source_timestamp DESC, id DESC LIMIT 1`
+      )
+      .get(assetType, source) as PriceRecord | undefined;
+    return row ?? null;
+  },
+
   getPreviousApprovedByAsset(assetType: AssetType, excludeId?: number): PriceRecord | null {
     const db = getDatabase();
     const row = excludeId

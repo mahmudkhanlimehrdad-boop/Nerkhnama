@@ -1,9 +1,13 @@
-import type {AssetType, RawProviderQuote} from '../types/market.ts';
+import type {AssetType, ProviderComparisonQuote, ProviderHealthStatus, RawProviderQuote} from '../types/market.ts';
 import type {PriceProvider, ProviderFetchResult} from './PriceProvider.ts';
 
 interface TalasanjApiPriceEntry {
   name_fa?: string;
   price?: unknown;
+  buy?: unknown;
+  sell?: unknown;
+  buy_price?: unknown;
+  sell_price?: unknown;
   change_pct?: unknown;
   prev_close?: unknown;
   day_low?: unknown;
@@ -25,6 +29,8 @@ interface TalasanjWidgetItem {
   k?: string;
   name?: string;
   price?: unknown;
+  buy?: unknown;
+  sell?: unknown;
   change?: unknown;
   unit?: string;
 }
@@ -37,6 +43,7 @@ interface TalasanjWidgetResponse {
 
 export interface TalasanjDiagnostics {
   endpoint: string;
+  keyConfigured: boolean;
   marketOpen: boolean | null;
   lastFetchAt: string | null;
   lastSourceTimestamp: string | null;
@@ -48,10 +55,13 @@ export interface TalasanjDiagnostics {
   latestQuotes: Array<{
     assetType: AssetType;
     price: number | null;
+    buyPrice: number | null;
+    sellPrice: number | null;
     currency: string;
     changePct: number | null;
     sourceTimestamp: string | null;
   }>;
+  quotesMap: Partial<Record<AssetType, ProviderComparisonQuote>>;
 }
 
 const TALASANJ_PRICES_ENDPOINT = 'https://talasanj.info/api/v1/prices';
@@ -88,17 +98,27 @@ function normalizeEpochMs(epochMs: unknown): string | null {
   return date.toISOString();
 }
 
+function convertToTomanIfRial(val: number | null, rawUnit?: string): number | null {
+  if (val === null) return null;
+  const u = (rawUnit || '').trim().toLowerCase();
+  if (u === 'irr' || u === 'rial' || u === 'ریال') {
+    return Math.round(val / 10);
+  }
+  return val;
+}
+
 /**
- * TalasanjProvider fetches real-time gold, mesghal, and ounce rates from
- * https://talasanj.info/api/v1/prices (with widget.json fallback)
- * as an auxiliary helper & automatic fallback feed without fabricating any values.
+ * TalasanjProvider fetches real-time gold (gram18), mesghal (mazaneh), and ounce rates from
+ * https://talasanj.info/api/v1/prices using server-side TALASANJ_KEY (with widget.json fallback).
+ * Domestic prices are always normalized to Iranian Toman (تومان).
  */
 export class TalasanjProvider implements PriceProvider {
   readonly id = 'talasanj';
-  readonly label = 'طلاسنج (منبع کمکی)';
+  readonly label = 'طلاسنج (Talasanj)';
 
   private diagnostics: TalasanjDiagnostics = {
     endpoint: TALASANJ_PRICES_ENDPOINT,
+    keyConfigured: false,
     marketOpen: null,
     lastFetchAt: null,
     lastSourceTimestamp: null,
@@ -108,19 +128,40 @@ export class TalasanjProvider implements PriceProvider {
       usd: null,
     },
     latestQuotes: [],
+    quotesMap: {},
   };
 
   private pricesApiCooldownUntilMs = 0;
+
+  private getApiKey(): string {
+    return (process.env.TALASANJ_KEY || process.env.TALASANJ_API_KEY || '').trim();
+  }
 
   isConfigured(): boolean {
     return true;
   }
 
+  hasApiKey(): boolean {
+    return Boolean(this.getApiKey());
+  }
+
+  getStatus(enabled: boolean): ProviderHealthStatus {
+    if (!enabled) return 'DISABLED';
+    if (this.diagnostics.lastError) return 'OFFLINE';
+    const ts = this.diagnostics.lastSourceTimestamp || this.diagnostics.lastFetchAt;
+    if (!ts) return 'OFFLINE';
+    const ageMs = Date.now() - Date.parse(ts);
+    if (Number.isNaN(ageMs) || ageMs > 10 * 60 * 1000) return 'STALE';
+    return 'ONLINE';
+  }
+
   getDiagnostics(): TalasanjDiagnostics {
     return {
       ...this.diagnostics,
+      keyConfigured: this.hasApiKey(),
       extraRates: {...this.diagnostics.extraRates},
       latestQuotes: [...this.diagnostics.latestQuotes],
+      quotesMap: {...this.diagnostics.quotesMap},
     };
   }
 
@@ -137,7 +178,7 @@ export class TalasanjProvider implements PriceProvider {
     if (appUrl) {
       headers['X-Client-Url'] = appUrl;
     }
-    const apiKey = (process.env.TALASANJ_API_KEY || '').trim();
+    const apiKey = this.getApiKey();
     if (apiKey) {
       headers['X-API-Key'] = apiKey;
     }
@@ -162,7 +203,7 @@ export class TalasanjProvider implements PriceProvider {
         signal: controller.signal,
       });
       if (!res.ok) {
-        if ((res.status === 401 || res.status === 403 || res.status === 429) && !(process.env.TALASANJ_API_KEY || '').trim()) {
+        if ((res.status === 401 || res.status === 403 || res.status === 429) && !this.getApiKey()) {
           this.pricesApiCooldownUntilMs = Date.now() + 30 * 60 * 1000;
         }
         throw new Error(`HTTP_${res.status}`);
@@ -180,16 +221,33 @@ export class TalasanjProvider implements PriceProvider {
         const entry = data.prices[key];
         if (!entry) continue;
 
-        const price = toFiniteNumber(entry.price);
         const isUsd = assetType === 'xau' || String(entry.unit || '').toLowerCase() === 'usd';
+        const rawUnit = entry.unit || data.unit;
+        const price = isUsd
+          ? toFiniteNumber(entry.price)
+          : convertToTomanIfRial(toFiniteNumber(entry.price), rawUnit);
+        const buyPrice = isUsd
+          ? null
+          : convertToTomanIfRial(toFiniteNumber(entry.buy_price ?? entry.buy), rawUnit);
+        const sellPrice = isUsd
+          ? null
+          : convertToTomanIfRial(toFiniteNumber(entry.sell_price ?? entry.sell), rawUnit);
+
+        const hasIndependentBuySell =
+          buyPrice !== null &&
+          sellPrice !== null &&
+          buyPrice > 0 &&
+          sellPrice > 0 &&
+          buyPrice <= sellPrice;
+
         const currency = isUsd ? 'USD' : 'IRT';
         const unit = isUsd ? 'دلار' : 'تومان';
         const itemTs = normalizeIsoTimestamp(entry.updated_at) ?? globalSourceTimestamp;
 
         quotes.push({
           assetType,
-          buyPrice: null,
-          sellPrice: null,
+          buyPrice: hasIndependentBuySell ? buyPrice : null,
+          sellPrice: hasIndependentBuySell ? sellPrice : null,
           referencePrice: price,
           currency,
           unit,
@@ -197,11 +255,14 @@ export class TalasanjProvider implements PriceProvider {
           sourceTimestamp: itemTs,
           receivedAt: fetchedAt,
           changePct: toFiniteNumber(entry.change_pct),
-          spreadPct: null,
+          spreadPct:
+            hasIndependentBuySell && buyPrice
+              ? Number((((sellPrice! - buyPrice) / buyPrice) * 100).toFixed(3))
+              : null,
           sourcesCount: toFiniteNumber(entry.sources) ?? 1,
           method: 'talasanj_api_v1',
           isStaleFromSource: false,
-          hasIndependentBuySell: false,
+          hasIndependentBuySell,
         });
       }
 
@@ -210,8 +271,8 @@ export class TalasanjProvider implements PriceProvider {
         httpStatus: res.status,
         marketOpen,
         sourceTimestamp: globalSourceTimestamp,
-        coinFull: toFiniteNumber(data.prices.coin_full?.price),
-        usd: toFiniteNumber(data.prices.usd?.price),
+        coinFull: convertToTomanIfRial(toFiniteNumber(data.prices.coin_full?.price), data.prices.coin_full?.unit || data.unit),
+        usd: convertToTomanIfRial(toFiniteNumber(data.prices.usd?.price), data.prices.usd?.unit || data.unit),
       };
     } finally {
       clearTimeout(timeout);
@@ -251,14 +312,14 @@ export class TalasanjProvider implements PriceProvider {
 
       for (const item of data.items) {
         const key = typeof item.k === 'string' ? item.k : '';
-        const price = toFiniteNumber(item.price);
+        const rawPrice = toFiniteNumber(item.price);
 
         if (key === 'coin_full') {
-          coinFull = price;
+          coinFull = convertToTomanIfRial(rawPrice, item.unit);
           continue;
         }
         if (key === 'usd') {
-          usd = price;
+          usd = convertToTomanIfRial(rawPrice, item.unit);
           continue;
         }
 
@@ -266,13 +327,23 @@ export class TalasanjProvider implements PriceProvider {
         if (!assetType) continue;
 
         const isUsd = assetType === 'xau' || String(item.unit || '').toLowerCase() === 'usd';
+        const price = isUsd ? rawPrice : convertToTomanIfRial(rawPrice, item.unit);
+        const buyPrice = isUsd ? null : convertToTomanIfRial(toFiniteNumber(item.buy), item.unit);
+        const sellPrice = isUsd ? null : convertToTomanIfRial(toFiniteNumber(item.sell), item.unit);
+        const hasIndependentBuySell =
+          buyPrice !== null &&
+          sellPrice !== null &&
+          buyPrice > 0 &&
+          sellPrice > 0 &&
+          buyPrice <= sellPrice;
+
         const currency = isUsd ? 'USD' : 'IRT';
         const unit = isUsd ? 'دلار' : 'تومان';
 
         quotes.push({
           assetType,
-          buyPrice: null,
-          sellPrice: null,
+          buyPrice: hasIndependentBuySell ? buyPrice : null,
+          sellPrice: hasIndependentBuySell ? sellPrice : null,
           referencePrice: price,
           currency,
           unit,
@@ -280,11 +351,14 @@ export class TalasanjProvider implements PriceProvider {
           sourceTimestamp,
           receivedAt: fetchedAt,
           changePct: toFiniteNumber(item.change),
-          spreadPct: null,
+          spreadPct:
+            hasIndependentBuySell && buyPrice
+              ? Number((((sellPrice! - buyPrice) / buyPrice) * 100).toFixed(3))
+              : null,
           sourcesCount: 1,
           method: 'talasanj_widget_fallback',
           isStaleFromSource: false,
-          hasIndependentBuySell: false,
+          hasIndependentBuySell,
         });
       }
 
@@ -303,6 +377,10 @@ export class TalasanjProvider implements PriceProvider {
 
   async fetchLatestPrices(): Promise<ProviderFetchResult> {
     const fetchedAt = new Date().toISOString();
+    const keyConfigured = this.hasApiKey();
+    if (keyConfigured) {
+      this.pricesApiCooldownUntilMs = 0;
+    }
 
     try {
       let usedEndpoint = TALASANJ_PRICES_ENDPOINT;
@@ -320,8 +398,21 @@ export class TalasanjProvider implements PriceProvider {
         }
       }
 
+      const quotesMap: Partial<Record<AssetType, ProviderComparisonQuote>> = {};
+      for (const q of parsed.quotes) {
+        quotesMap[q.assetType] = {
+          referencePrice: q.referencePrice,
+          buyPrice: q.buyPrice,
+          sellPrice: q.sellPrice,
+          currency: q.currency,
+          changePct: q.changePct,
+          sourceTimestamp: q.sourceTimestamp,
+        };
+      }
+
       this.diagnostics = {
         endpoint: usedEndpoint,
+        keyConfigured,
         marketOpen: parsed.marketOpen,
         lastFetchAt: fetchedAt,
         lastSourceTimestamp: parsed.sourceTimestamp,
@@ -330,10 +421,13 @@ export class TalasanjProvider implements PriceProvider {
         latestQuotes: parsed.quotes.map((q) => ({
           assetType: q.assetType,
           price: q.referencePrice,
+          buyPrice: q.buyPrice,
+          sellPrice: q.sellPrice,
           currency: q.currency,
           changePct: q.changePct,
           sourceTimestamp: q.sourceTimestamp,
         })),
+        quotesMap,
       };
 
       return {
@@ -345,6 +439,7 @@ export class TalasanjProvider implements PriceProvider {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'TALASANJ_FETCH_FAILED';
+      this.diagnostics.keyConfigured = keyConfigured;
       this.diagnostics.lastError = msg;
       return {
         providerId: this.id,

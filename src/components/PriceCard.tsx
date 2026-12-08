@@ -68,10 +68,30 @@ export const PriceCard: React.FC<PriceCardProps> = ({
   const isDown = effectiveChange !== null && effectiveChange < 0;
   const statusInfo = translateValidationStatus(asset.validationStatus);
 
+  const showBuySell =
+    asset.assetType !== 'xau' &&
+    asset.pricingMode !== 'hidden' &&
+    asset.buyPrice !== null &&
+    asset.sellPrice !== null;
+
+  const pricingModeLabel =
+    asset.pricingMode === 'api'
+      ? 'دریافتی از API'
+      : asset.pricingMode === 'calculated'
+        ? 'محاسباتی'
+        : null;
+
+  const isLiveQuote =
+    !isOfflineSnapshot && !asset.isStale && asset.providerStatus !== 'OFFLINE' && asset.isLive !== false;
+
+  const buySellShareBlock = showBuySell
+    ? `\nقیمت خرید: ${formatPrice(asset.buyPrice!, asset.currency)} ${asset.unitFa}\nقیمت فروش: ${formatPrice(asset.sellPrice!, asset.currency)} ${asset.unitFa}${pricingModeLabel ? ` (${pricingModeLabel})` : ''}`
+    : '';
+
   const shareText = `${asset.titleFa} (${asset.subtitleFa})\nقیمت مرجع: ${formatPrice(
     asset.referencePrice,
     asset.currency
-  )} ${asset.unitFa}\nتغییر: ${formatPercent(effectiveChange)}\nبروزرسانی: ${formatTehranDateTime(
+  )} ${asset.unitFa}${buySellShareBlock}\nتغییر: ${formatPercent(effectiveChange)}\nبروزرسانی: ${formatTehranDateTime(
     asset.sourceTimestamp
   )}\nمنبع نمایش: نرخ‌نما`;
 
@@ -138,8 +158,15 @@ export const PriceCard: React.FC<PriceCardProps> = ({
 
         {/* Reference Price (Primary Display) */}
         <div className="mt-5">
-          <div className="text-xs font-medium text-[var(--nn-mid)] mb-1">
-            {asset.assetType === 'xau' ? 'قیمت جهانی (XAU/USD)' : 'قیمت مرجع'}
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <span className="text-xs font-medium text-[var(--nn-mid)]">
+              {asset.assetType === 'xau' ? 'قیمت جهانی (XAU/USD)' : 'قیمت مرجع'}
+            </span>
+            {asset.pricingSourceLabel && (
+              <span className="text-[11px] text-[var(--nn-mid)]">
+                منبع: <span className="text-[var(--nn-soft)]">{asset.pricingSourceLabel}</span>
+              </span>
+            )}
           </div>
           <div className="flex items-baseline gap-2 flex-wrap">
             <span className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[var(--nn-cream)] dark:text-[#ffd6aa] font-mono-num">
@@ -174,23 +201,19 @@ export const PriceCard: React.FC<PriceCardProps> = ({
           </div>
         </div>
 
-        {/* Independent Buy / Sell Section for 18K and Mesghal */}
-        {asset.assetType !== 'xau' && (
+        {/* Smart Buy / Sell Section for 18K and Mesghal */}
+        {showBuySell && (
           <div className="mt-5 pt-4 border-t border-[var(--nn-line)] grid grid-cols-2 gap-4">
             <div>
               <div className="text-xs text-[var(--nn-mid)]">قیمت خرید</div>
-              <div className="mt-1 text-sm font-semibold text-[var(--nn-cream)] font-mono-num">
-                {asset.hasIndependentBuySell && asset.buyPrice !== null
-                  ? `${formatPrice(asset.buyPrice, asset.currency)} ${asset.unitFa}`
-                  : 'اطلاعات موجود نیست'}
+              <div className="mt-1 text-sm sm:text-base font-bold text-emerald-700 dark:text-emerald-400 font-mono-num">
+                {formatPrice(asset.buyPrice!, asset.currency)} {asset.unitFa}
               </div>
             </div>
             <div>
               <div className="text-xs text-[var(--nn-mid)]">قیمت فروش</div>
-              <div className="mt-1 text-sm font-semibold text-[var(--nn-cream)] font-mono-num">
-                {asset.hasIndependentBuySell && asset.sellPrice !== null
-                  ? `${formatPrice(asset.sellPrice, asset.currency)} ${asset.unitFa}`
-                  : 'اطلاعات موجود نیست'}
+              <div className="mt-1 text-sm sm:text-base font-bold text-[#c9580e] dark:text-[#ffd6aa] font-mono-num">
+                {formatPrice(asset.sellPrice!, asset.currency)} {asset.unitFa}
               </div>
             </div>
           </div>
@@ -199,6 +222,21 @@ export const PriceCard: React.FC<PriceCardProps> = ({
 
       {/* Footer Metadata (Clean unboxed typography, no pill clutter) */}
       <div className="mt-5 pt-4 border-t border-[var(--nn-line)] space-y-2 text-xs">
+        {pricingModeLabel && showBuySell && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[var(--nn-mid)]">نوع قیمت خرید و فروش:</span>
+            <span
+              className={`font-semibold ${
+                asset.pricingMode === 'api'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-[var(--nn-cream)] dark:text-[#ffd6aa]'
+              }`}
+            >
+              {pricingModeLabel}
+            </span>
+          </div>
+        )}
+
         <div className="flex items-center justify-between gap-2 text-[var(--nn-mid)]">
           <span className="inline-flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 shrink-0" />
@@ -210,7 +248,7 @@ export const PriceCard: React.FC<PriceCardProps> = ({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[var(--nn-mid)]">اعتبار داده:</span>
+          <span className="text-[var(--nn-mid)]">وضعیت اعتبار داده:</span>
           <span
             className={`inline-flex items-center gap-1 font-semibold ${
               statusInfo.tone === 'emerald'
@@ -229,10 +267,14 @@ export const PriceCard: React.FC<PriceCardProps> = ({
           </span>
         </div>
 
-        {isOfflineSnapshot && (
+        {!isLiveQuote && (
           <div className="flex items-center gap-1.5 text-[#c9580e] dark:text-[#f89640] pt-1">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span>داده ذخیره‌شده آفلاین (غیرزنده)</span>
+            <span>
+              {isOfflineSnapshot
+                ? 'آخرین نرخ معتبر ذخیره‌شده (آفلاین — غیرلحظه‌ای)'
+                : 'آخرین نرخ معتبر دریافت‌شده (عدم بروزرسانی لحظه‌ای)'}
+            </span>
           </div>
         )}
       </div>

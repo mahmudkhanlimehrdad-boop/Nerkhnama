@@ -96,6 +96,7 @@ adminRouter.get('/overview', (_req, res) => {
   res.json({
     ok: true,
     providers: PriceService.getProviderDiagnostics(),
+    pricingConfig: PriceService.getPricingConfig(),
     priceService: {
       lastSuccessfulFetch: PriceService.lastSuccessfulFetchAt,
       lastAttemptAt: PriceService.lastAttemptAt,
@@ -130,6 +131,7 @@ adminRouter.get('/overview', (_req, res) => {
 
 adminRouter.put('/settings', async (req, res) => {
   const body = req.body as Record<string, unknown>;
+  let providerConfigChanged = false;
 
   if (body.refresh_interval_seconds !== undefined) {
     const sec = Number(body.refresh_interval_seconds);
@@ -221,8 +223,94 @@ adminRouter.put('/settings', async (req, res) => {
     SystemRepository.setSetting('secondary_provider_url', urlStr);
   }
 
-  SystemRepository.log('admin', 'INFO', 'تنظیمات سیستم توسط مدیر بروزرسانی شد.');
-  res.json({ok: true, settings: SystemRepository.getAllSettings()});
+  // Buy & Sell Pricing Engine Settings
+  if (body.buy_sell_enabled !== undefined) {
+    const enabled = body.buy_sell_enabled === true || body.buy_sell_enabled === 'true';
+    SystemRepository.setSetting('buy_sell_enabled', enabled ? 'true' : 'false');
+  }
+
+  const effectiveMethod =
+    body.margin_method !== undefined
+      ? String(body.margin_method).trim()
+      : SystemRepository.getSetting('margin_method');
+
+  if (body.margin_method !== undefined) {
+    if (effectiveMethod !== 'fixed' && effectiveMethod !== 'percent') {
+      res.status(400).json({ok: false, error: 'روش محاسبه حاشیه باید درصدی یا مبلغ ثابت باشد.'});
+      return;
+    }
+    SystemRepository.setSetting('margin_method', effectiveMethod);
+  }
+
+  const maxMargin = effectiveMethod === 'percent' ? 50 : 50_000_000;
+  const marginFields = [
+    {key: 'gold_18k_buy_margin', label: 'حاشیه خرید طلای ۱۸ عیار'},
+    {key: 'gold_18k_sell_margin', label: 'حاشیه فروش طلای ۱۸ عیار'},
+    {key: 'gold_mesghal_buy_margin', label: 'حاشیه خرید مظنه'},
+    {key: 'gold_mesghal_sell_margin', label: 'حاشیه فروش مظنه'},
+  ] as const;
+
+  for (const field of marginFields) {
+    if (body[field.key] !== undefined) {
+      const val = Number(body[field.key]);
+      if (!Number.isFinite(val) || val < 0 || val > maxMargin) {
+        res.status(400).json({
+          ok: false,
+          error:
+            effectiveMethod === 'percent'
+              ? `${field.label} در حالت درصدی باید بین ۰ تا ۵۰ درصد باشد.`
+              : `${field.label} باید عددی غیرمنفی و معتبر به تومان باشد.`,
+        });
+        return;
+      }
+      const normalized = effectiveMethod === 'percent' ? Number(val.toFixed(3)) : Math.round(val);
+      SystemRepository.setSetting(field.key, String(normalized));
+    }
+  }
+
+  const validProviders = ['talasanj', 'ezrate', 'nerkhara'];
+  if (body.primary_provider !== undefined) {
+    const p = String(body.primary_provider).trim().toLowerCase();
+    if (!validProviders.includes(p)) {
+      res.status(400).json({ok: false, error: 'منبع اصلی قیمت نامعتبر است.'});
+      return;
+    }
+    SystemRepository.setSetting('primary_provider', p);
+    providerConfigChanged = true;
+  }
+
+  if (body.fallback_provider !== undefined) {
+    const f = String(body.fallback_provider).trim().toLowerCase();
+    if (![...validProviders, 'none'].includes(f)) {
+      res.status(400).json({ok: false, error: 'منبع جایگزین قیمت نامعتبر است.'});
+      return;
+    }
+    SystemRepository.setSetting('fallback_provider', f);
+    providerConfigChanged = true;
+  }
+
+  for (const toggleKey of [
+    'provider_talasanj_enabled',
+    'provider_ezrate_enabled',
+    'provider_nerkhara_enabled',
+  ] as const) {
+    if (body[toggleKey] !== undefined) {
+      const enabled = body[toggleKey] === true || body[toggleKey] === 'true';
+      SystemRepository.setSetting(toggleKey, enabled ? 'true' : 'false');
+      providerConfigChanged = true;
+    }
+  }
+
+  if (providerConfigChanged) {
+    void PriceService.refreshPrices('admin');
+  }
+
+  SystemRepository.log('admin', 'INFO', 'تنظیمات سیستم و قیمت‌گذاری توسط مدیر بروزرسانی شد.');
+  res.json({
+    ok: true,
+    settings: SystemRepository.getAllSettings(),
+    pricingConfig: PriceService.getPricingConfig(),
+  });
 });
 
 adminRouter.post('/actions/fetch', async (_req, res) => {

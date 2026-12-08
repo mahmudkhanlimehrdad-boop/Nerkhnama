@@ -1,4 +1,6 @@
 import {
+  Activity,
+  Calculator,
   KeyRound,
   Lock,
   LogOut,
@@ -6,11 +8,24 @@ import {
   Save,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
 import React, {useCallback, useEffect, useState} from 'react';
-import type {InspectionResult, PriceRecord, SystemLogEntry} from '../types/market.ts';
+import type {
+  FallbackProviderId,
+  InspectionResult,
+  PriceRecord,
+  PricingMethod,
+  PricingSettingsConfig,
+  ProviderComparisonRow,
+  ProviderHealthStatus,
+  ProviderSourceId,
+  SourceSpreadComparison,
+  SystemLogEntry,
+} from '../types/market.ts';
 import {
+  formatPercent,
   formatPrice,
   formatTehranDateTime,
   toPersianDigits,
@@ -20,12 +35,36 @@ import {
 import {InspectorPage} from './InspectorPage.tsx';
 import {StatusPage} from './StatusPage.tsx';
 
+function translateProviderStatus(status: ProviderHealthStatus): {
+  label: string;
+  tone: 'emerald' | 'amber' | 'rose' | 'muted';
+} {
+  switch (status) {
+    case 'ONLINE':
+      return {label: 'آنلاین (ONLINE)', tone: 'emerald'};
+    case 'STALE':
+      return {label: 'قدیمی (STALE)', tone: 'amber'};
+    case 'DISABLED':
+      return {label: 'غیرفعال', tone: 'muted'};
+    case 'OFFLINE':
+    default:
+      return {label: 'قطع‌شده (OFFLINE)', tone: 'rose'};
+  }
+}
+
 interface AdminOverview {
+  pricingConfig?: PricingSettingsConfig;
   providers: {
-    primary: {id: string; configured: boolean};
+    primary: {id: string; labelFa?: string; configured: boolean};
+    fallback?: {id: string; labelFa?: string};
+    comparison?: {
+      providers: ProviderComparisonRow[];
+      spreads: SourceSpreadComparison[];
+    };
     auxiliary?: {
       id: string;
       configured: boolean;
+      keyConfigured?: boolean;
       intervalSeconds?: number;
       endpoint?: string;
       marketOpen?: boolean | null;
@@ -123,6 +162,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [geminiModel, setGeminiModel] = useState('gemini-4-hydrogen');
   const [geminiDailyLimit, setGeminiDailyLimit] = useState('350');
   const [secondaryUrl, setSecondaryUrl] = useState('');
+
+  // Buy & Sell Pricing Management state
+  const [buySellEnabled, setBuySellEnabled] = useState(true);
+  const [marginMethod, setMarginMethod] = useState<PricingMethod>('fixed');
+  const [gold18kBuyMargin, setGold18kBuyMargin] = useState('50000');
+  const [gold18kSellMargin, setGold18kSellMargin] = useState('50000');
+  const [goldMesghalBuyMargin, setGoldMesghalBuyMargin] = useState('200000');
+  const [goldMesghalSellMargin, setGoldMesghalSellMargin] = useState('200000');
+  const [primaryProvider, setPrimaryProvider] = useState<ProviderSourceId>('talasanj');
+  const [fallbackProvider, setFallbackProvider] = useState<FallbackProviderId>('ezrate');
+  const [talasanjEnabled, setTalasanjEnabled] = useState(true);
+  const [ezrateEnabled, setEzrateEnabled] = useState(true);
+  const [nerkharaEnabled, setNerkharaEnabled] = useState(true);
+
   const [savingSettings, setSavingSettings] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
 
@@ -166,6 +219,22 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         setGeminiModel(json.settings.gemini_model || json.aiService.modelName);
         setGeminiDailyLimit(json.settings.gemini_daily_limit || '350');
         setSecondaryUrl(json.settings.secondary_provider_url || '');
+
+        setBuySellEnabled(json.settings.buy_sell_enabled !== 'false');
+        setMarginMethod(json.settings.margin_method === 'percent' ? 'percent' : 'fixed');
+        setGold18kBuyMargin(json.settings.gold_18k_buy_margin ?? '50000');
+        setGold18kSellMargin(json.settings.gold_18k_sell_margin ?? '50000');
+        setGoldMesghalBuyMargin(json.settings.gold_mesghal_buy_margin ?? '200000');
+        setGoldMesghalSellMargin(json.settings.gold_mesghal_sell_margin ?? '200000');
+        setPrimaryProvider(
+          (json.settings.primary_provider as ProviderSourceId) || 'talasanj'
+        );
+        setFallbackProvider(
+          (json.settings.fallback_provider as FallbackProviderId) || 'ezrate'
+        );
+        setTalasanjEnabled(json.settings.provider_talasanj_enabled !== 'false');
+        setEzrateEnabled(json.settings.provider_ezrate_enabled !== 'false');
+        setNerkharaEnabled(json.settings.provider_nerkhara_enabled !== 'false');
       }
     } catch {
       onShowToast('خطا در دریافت اطلاعات پنل مدیریت.');
@@ -274,6 +343,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           gemini_model: geminiModel,
           gemini_daily_limit: Number(geminiDailyLimit),
           secondary_provider_url: secondaryUrl,
+          buy_sell_enabled: buySellEnabled,
+          margin_method: marginMethod,
+          gold_18k_buy_margin: Number(gold18kBuyMargin),
+          gold_18k_sell_margin: Number(gold18kSellMargin),
+          gold_mesghal_buy_margin: Number(goldMesghalBuyMargin),
+          gold_mesghal_sell_margin: Number(goldMesghalSellMargin),
+          primary_provider: primaryProvider,
+          fallback_provider: fallbackProvider,
+          provider_talasanj_enabled: talasanjEnabled,
+          provider_ezrate_enabled: ezrateEnabled,
+          provider_nerkhara_enabled: nerkharaEnabled,
         }),
       });
       const json = (await res.json()) as {ok: boolean; error?: string};
@@ -281,8 +361,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         onShowToast(json.error || 'خطا در ذخیره تنظیمات.');
         return;
       }
-      onShowToast('تنظیمات سیستم با موفقیت ذخیره شد.');
+      onShowToast('تنظیمات سیستم و قیمت‌گذاری با موفقیت ذخیره شد.');
       await fetchOverview();
+      await onDataMutated();
     } catch {
       onShowToast('خطا در ذخیره تنظیمات.');
     } finally {
@@ -488,260 +569,582 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       ) : overview ? (
         <>
           {activeTab === 'overview' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Technical Diagnostics */}
-              <div className="rounded-[10px] glass-panel p-6 space-y-4">
-                <h2 className="text-base font-bold text-[var(--nn-cream)]">
-                  وضعیت فنی منابع قیمت و Gemini
-                </h2>
-                <div className="space-y-2.5 text-xs">
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">منبع اولیه فعال:</span>
-                    <span className="font-mono-num font-semibold text-[var(--nn-cream)] dark:text-[#ffd6aa]">
-                      NerkhAra API v1 ({overview.providers.primary.configured ? 'متصل' : 'غیرفعال'})
-                    </span>
-                  </div>
-                  <div className="flex flex-col gap-1.5 py-2 border-b border-[var(--nn-line)]">
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[var(--nn-mid)]">منبع کمکی و پشتیبان (طلاسنج):</span>
-                      <span className="font-mono-num text-[var(--nn-soft)] text-left">
-                        {overview.providers.auxiliary?.lastError
-                          ? `خطا (${overview.providers.auxiliary.lastError})`
-                          : overview.providers.auxiliary?.lastFetchAt
-                            ? `متصل · بروزرسانی ${formatTehranDateTime(overview.providers.auxiliary.lastSourceTimestamp || overview.providers.auxiliary.lastFetchAt)}`
-                            : 'فعال (talasanj.info)'}
-                      </span>
+            <div className="space-y-6">
+              {/* Dedicated Section: مدیریت قیمت خرید و فروش */}
+              <section className="rounded-[10px] glass-panel p-6 space-y-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--nn-line)] pb-4">
+                  <div className="flex items-start gap-2.5">
+                    <Calculator className="w-5 h-5 text-[#f89640] shrink-0 mt-0.5" />
+                    <div>
+                      <h2 className="text-lg font-extrabold text-[var(--nn-cream)]">
+                        مدیریت قیمت خرید و فروش
+                      </h2>
+                      <p className="text-xs text-[var(--nn-mid)] mt-0.5">
+                        تنظیم حاشیه خرید و فروش مستقل طلای ۱۸ عیار و مظنه، انتخاب منابع اصلی/جایگزین و مشاهده مقایسه زنده APIها
+                      </p>
                     </div>
-                    {overview.providers.auxiliary?.latestQuotes &&
-                      overview.providers.auxiliary.latestQuotes.length > 0 && (
-                        <div className="flex flex-wrap gap-2 text-[11px] font-mono-num text-[var(--nn-mid)]">
-                          {overview.providers.auxiliary.latestQuotes.map((q) => (
-                            <span
-                              key={q.assetType}
-                              className="rounded px-2 py-0.5 glass-subtle text-[var(--nn-soft)]"
-                            >
-                              {translateAssetName(q.assetType)}:{' '}
-                              {q.price !== null ? formatPrice(q.price, q.currency) : '—'}
-                            </span>
-                          ))}
-                        </div>
-                      )}
                   </div>
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">منبع دوم (EZRate API v1):</span>
-                    <span className="font-mono-num text-[var(--nn-soft)] text-left">
-                      {overview.providers.secondary.keyConfigured
-                        ? `متصل (${overview.providers.secondary.baseUrl})`
-                        : `آماده (${overview.providers.secondary.baseUrl} · کلید EZRATE_API_KEY تنظیم نشده)`}
-                    </span>
+
+                  <label className="inline-flex items-center gap-2.5 cursor-pointer select-none rounded-lg glass-subtle px-3.5 py-2 text-xs font-semibold text-[var(--nn-cream)]">
+                    <input
+                      type="checkbox"
+                      checked={buySellEnabled}
+                      onChange={(e) => setBuySellEnabled(e.target.checked)}
+                      className="rounded border-[var(--nn-glass-border)] accent-[#e26a18] w-4 h-4"
+                    />
+                    <span>نمایش قیمت خرید و فروش در صفحه اصلی</span>
+                  </label>
+                </div>
+
+                <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-6">
+                  {/* Method & Sources Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1.5 font-medium">
+                        روش محاسبه حاشیه
+                      </label>
+                      <select
+                        value={marginMethod}
+                        onChange={(e) => setMarginMethod(e.target.value as PricingMethod)}
+                        className="w-full rounded-lg glass-input px-3 py-2.5 font-medium"
+                      >
+                        <option value="fixed">مبلغ ثابت به تومان</option>
+                        <option value="percent">درصدی (٪ از قیمت مرجع)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1.5 font-medium">
+                        منبع اصلی قیمت
+                      </label>
+                      <select
+                        value={primaryProvider}
+                        onChange={(e) => setPrimaryProvider(e.target.value as ProviderSourceId)}
+                        className="w-full rounded-lg glass-input px-3 py-2.5 font-medium"
+                      >
+                        <option value="talasanj">طلاسنج (talasanj.info)</option>
+                        <option value="ezrate">ایزی‌ریت (EZRate - خرید/فروش API)</option>
+                        <option value="nerkhara">نرخ‌آرا (NerkhAra API v1)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1.5 font-medium">
+                        منبع جایگزین (Fallback)
+                      </label>
+                      <select
+                        value={fallbackProvider}
+                        onChange={(e) => setFallbackProvider(e.target.value as FallbackProviderId)}
+                        className="w-full rounded-lg glass-input px-3 py-2.5 font-medium"
+                      >
+                        <option value="ezrate">ایزی‌ریت (EZRate)</option>
+                        <option value="talasanj">طلاسنج (Talasanj)</option>
+                        <option value="nerkhara">نرخ‌آرا (NerkhAra)</option>
+                        <option value="none">بدون منبع جایگزین</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1.5 font-medium">
+                        فاصله به‌روزرسانی خودکار
+                      </label>
+                      <select
+                        value={refreshInterval}
+                        onChange={(e) => setRefreshInterval(e.target.value)}
+                        className="w-full rounded-lg glass-input px-3 py-2.5 font-mono-num"
+                      >
+                        <option value="20">هر ۲۰ ثانیه (پیشنهادی طلاسنج)</option>
+                        <option value="30">هر ۳۰ ثانیه</option>
+                        <option value="60">هر ۶۰ ثانیه (۱ دقیقه)</option>
+                        <option value="120">هر ۱۲۰ ثانیه (۲ دقیقه)</option>
+                        <option value="300">هر ۳۰۰ ثانیه (۵ دقیقه)</option>
+                        <option value="600">هر ۶۰۰ ثانیه (۱۰ دقیقه)</option>
+                      </select>
+                    </div>
                   </div>
-                  {overview.providers.secondary.remainingDay !== null &&
-                    overview.providers.secondary.remainingDay !== undefined && (
-                      <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                        <span className="text-[var(--nn-mid)]">سهمیه باقیمانده EZRate:</span>
-                        <span className="font-mono-num text-[var(--nn-soft)]">
-                          روزانه: {toPersianDigits(overview.providers.secondary.remainingDay)} · ماهانه:{' '}
-                          {toPersianDigits(overview.providers.secondary.remainingMonth ?? 0)}
+
+                  {/* Independent Buy / Sell Margins */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                    <div className="rounded-lg glass-subtle p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-sm text-[var(--nn-cream)]">
+                          طلای ۱۸ عیار (هر گرم)
+                        </span>
+                        <span className="text-[11px] text-[var(--nn-mid)]">
+                          واحد: {marginMethod === 'percent' ? 'درصد (٪)' : 'تومان'}
                         </span>
                       </div>
-                    )}
-                  {overview.providers.secondary.lastError && (
-                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                      <span className="text-[var(--nn-mid)]">وضعیت منبع دوم:</span>
-                      <span className="text-[#c9580e] dark:text-[#f89640]">
-                        {overview.providers.secondary.lastError}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[var(--nn-soft)] mb-1">
+                            حاشیه خرید (کسر از مرجع)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={marginMethod === 'percent' ? 50 : 50000000}
+                            step={marginMethod === 'percent' ? '0.05' : '1000'}
+                            value={gold18kBuyMargin}
+                            onChange={(e) => setGold18kBuyMargin(e.target.value)}
+                            className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[var(--nn-soft)] mb-1">
+                            حاشیه فروش (افزوده به مرجع)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={marginMethod === 'percent' ? 50 : 50000000}
+                            step={marginMethod === 'percent' ? '0.05' : '1000'}
+                            value={gold18kSellMargin}
+                            onChange={(e) => setGold18kSellMargin(e.target.value)}
+                            className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg glass-subtle p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-sm text-[var(--nn-cream)]">
+                          مظنه آب‌شده (مثقال ۱۷ عیار)
+                        </span>
+                        <span className="text-[11px] text-[var(--nn-mid)]">
+                          واحد: {marginMethod === 'percent' ? 'درصد (٪)' : 'تومان'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[var(--nn-soft)] mb-1">
+                            حاشیه خرید (کسر از مرجع)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={marginMethod === 'percent' ? 50 : 50000000}
+                            step={marginMethod === 'percent' ? '0.05' : '5000'}
+                            value={goldMesghalBuyMargin}
+                            onChange={(e) => setGoldMesghalBuyMargin(e.target.value)}
+                            className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[var(--nn-soft)] mb-1">
+                            حاشیه فروش (افزوده به مرجع)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={marginMethod === 'percent' ? 50 : 50000000}
+                            step={marginMethod === 'percent' ? '0.05' : '5000'}
+                            value={goldMesghalSellMargin}
+                            onChange={(e) => setGoldMesghalSellMargin(e.target.value)}
+                            className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Enable / Disable Individual Sources */}
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg glass-subtle p-4 text-xs">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <span className="font-semibold text-[var(--nn-soft)] inline-flex items-center gap-1.5">
+                        <SlidersHorizontal className="w-4 h-4 text-[#f89640]" />
+                        <span>فعال‌سازی منابع قیمت:</span>
+                      </span>
+
+                      <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={talasanjEnabled}
+                          onChange={(e) => setTalasanjEnabled(e.target.checked)}
+                          className="rounded border-[var(--nn-glass-border)] accent-[#e26a18] w-4 h-4"
+                        />
+                        <span className="text-[var(--nn-cream)]">طلاسنج (Talasanj API)</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={ezrateEnabled}
+                          onChange={(e) => setEzrateEnabled(e.target.checked)}
+                          className="rounded border-[var(--nn-glass-border)] accent-[#e26a18] w-4 h-4"
+                        />
+                        <span className="text-[var(--nn-cream)]">ایزی‌ریت (EZRate API)</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={nerkharaEnabled}
+                          onChange={(e) => setNerkharaEnabled(e.target.checked)}
+                          className="rounded border-[var(--nn-glass-border)] accent-[#e26a18] w-4 h-4"
+                        />
+                        <span className="text-[var(--nn-cream)]">نرخ‌آرا (NerkhAra API)</span>
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingSettings}
+                      className="inline-flex items-center gap-2 rounded-lg bg-[#e26a18] hover:bg-[#f89640] text-[#050302] font-semibold px-4 py-2.5 text-xs transition-colors disabled:opacity-50"
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات قیمت‌گذاری'}</span>
+                    </button>
+                  </div>
+                </form>
+
+                {/* Live Per-API Price Comparison & Spread Diagnostics */}
+                {overview.providers.comparison && (
+                  <div className="space-y-4 pt-2 border-t border-[var(--nn-line)]">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-bold text-[var(--nn-cream)] flex items-center gap-2">
+                        <Activity className="w-4 h-4 text-[#f89640]" />
+                        <span>مقایسه زنده قیمت‌های دریافتی از هر API</span>
+                      </h3>
+                      <span className="text-[11px] text-[var(--nn-mid)]">
+                        واحد طلای داخلی: تومان · فرمول محاسبه: خرید = مرجع − حاشیه | فروش = مرجع + حاشیه
                       </span>
                     </div>
-                  )}
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">آخرین درخواست موفق:</span>
-                    <span className="font-mono-num text-[var(--nn-soft)]">
-                      {formatTehranDateTime(overview.priceService.lastSuccessfulFetch)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">خطای اخیر API قیمت:</span>
-                    <span className="text-rose-600 dark:text-rose-400">
-                      {overview.priceService.lastError || 'بدون خطا'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">وضعیت کلید و مدل Gemini:</span>
-                    <span className="font-mono-num text-[var(--nn-soft)]">
-                      {overview.aiService.keyConfigured ? 'کلید تنظیم‌شده' : 'کلید موجود نیست'} ·{' '}
-                      {overview.aiService.modelName} ({overview.aiService.modelVerified ? 'تاییدشده' : 'تاییدنشده'})
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">ایجینت کمکی (هنگام محدودیت Gemini):</span>
-                    <span className="font-mono-num text-[var(--nn-soft)]">
-                      {overview.aiService.auxiliaryConfigured ? 'کلید تنظیم‌شده' : 'کلید موجود نیست'} ·{' '}
-                      {overview.aiService.auxiliaryModelName || 'experiential-small-model'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
-                    <span className="text-[var(--nn-mid)]">دوره بازرسی خودکار هوش مصنوعی:</span>
-                    <span className="font-mono-num text-[var(--nn-soft)]">
-                      هر {toPersianDigits(Math.round(overview.aiService.inspectionIntervalSeconds / 60))} دقیقه ({toPersianDigits(overview.aiService.inspectionIntervalSeconds)} ثانیه)
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <span className="text-[var(--nn-mid)]">خطای اخیر Gemini:</span>
-                    <span className="text-rose-600 dark:text-rose-400">
-                      {overview.aiService.lastError || 'بدون خطا'}
-                    </span>
-                  </div>
-                </div>
-              </div>
 
-              {/* Admin Settings Form */}
-              <form
-                onSubmit={(e) => void handleSaveSettings(e)}
-                className="rounded-[10px] glass-panel p-6 space-y-4"
-              >
-                <h2 className="text-base font-bold text-[var(--nn-cream)]">
-                  پیکربندی سیستم
-                </h2>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-right">
+                        <thead>
+                          <tr className="border-b border-[var(--nn-line)] text-[var(--nn-mid)]">
+                            <th className="py-2 px-3">منبع API</th>
+                            <th className="py-2 px-3">وضعیت منبع</th>
+                            <th className="py-2 px-3">طلای ۱۸ عیار (تومان)</th>
+                            <th className="py-2 px-3">مظنه آب‌شده (تومان)</th>
+                            <th className="py-2 px-3">زمان منبع</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--nn-line)]">
+                          {overview.providers.comparison.providers.map((row) => {
+                            const st = translateProviderStatus(row.status);
+                            const g18 = row.quotes.gold_18k;
+                            const msg = row.quotes.gold_mesghal;
+                            return (
+                              <tr key={row.providerId}>
+                                <td className="py-2.5 px-3 font-semibold text-[var(--nn-cream)]">
+                                  <div>{row.labelFa}</div>
+                                  {row.lastError && (
+                                    <div className="text-[11px] font-normal text-rose-500 dark:text-rose-400 mt-0.5">
+                                      {row.lastError}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <span
+                                    className={`font-bold ${
+                                      st.tone === 'emerald'
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : st.tone === 'amber'
+                                          ? 'text-[#c9580e] dark:text-[#f89640]'
+                                          : st.tone === 'rose'
+                                            ? 'text-rose-600 dark:text-rose-400'
+                                            : 'text-[var(--nn-mid)]'
+                                    }`}
+                                  >
+                                    {st.label}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 font-mono-num text-[var(--nn-soft)]">
+                                  {g18?.referencePrice ? (
+                                    <div>
+                                      <div className="font-bold text-[var(--nn-cream)]">
+                                        مرجع: {formatPrice(g18.referencePrice, 'IRT')}
+                                      </div>
+                                      {g18.buyPrice && g18.sellPrice && (
+                                        <div className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                                          خرید: {formatPrice(g18.buyPrice, 'IRT')} · فروش:{' '}
+                                          {formatPrice(g18.sellPrice, 'IRT')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono-num text-[var(--nn-soft)]">
+                                  {msg?.referencePrice ? (
+                                    <div>
+                                      <div className="font-bold text-[var(--nn-cream)]">
+                                        مرجع: {formatPrice(msg.referencePrice, 'IRT')}
+                                      </div>
+                                      {msg.buyPrice && msg.sellPrice && (
+                                        <div className="text-[11px] text-emerald-600 dark:text-emerald-400 mt-0.5">
+                                          خرید: {formatPrice(msg.buyPrice, 'IRT')} · فروش:{' '}
+                                          {formatPrice(msg.sellPrice, 'IRT')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono-num text-[var(--nn-mid)]">
+                                  {formatTehranDateTime(row.lastSourceTimestamp || row.lastFetchAt)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                  <div>
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      فاصله بروزرسانی خودکار (ثانیه)
-                    </label>
-                    <select
-                      value={refreshInterval}
-                      onChange={(e) => setRefreshInterval(e.target.value)}
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
-                    >
-                      <option value="20">۲۰ ثانیه (بروزرسانی زنده طلاسنج - پیش‌فرض)</option>
-                      <option value="60">۶۰ ثانیه (هر ۱ دقیقه)</option>
-                      <option value="120">۱۲۰ ثانیه (هر ۲ دقیقه)</option>
-                      <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
-                      <option value="600">۶۰۰ ثانیه (۱۰ دقیقه)</option>
-                    </select>
+                    {overview.providers.comparison.spreads.length > 0 && (
+                      <div className="rounded-lg glass-subtle p-3.5 space-y-2 text-xs">
+                        <div className="font-bold text-[var(--nn-soft)]">
+                          اختلاف قیمت بین منابع فعال:
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {overview.providers.comparison.spreads.map((sp, idx) => (
+                            <div
+                              key={`${sp.assetType}-${sp.sourceA}-${sp.sourceB}-${idx}`}
+                              className="flex items-center justify-between gap-2 rounded px-3 py-2 border border-[var(--nn-line)]"
+                            >
+                              <span className="text-[var(--nn-cream)]">
+                                {translateAssetName(sp.assetType)} ({sp.labelA} در برابر {sp.labelB})
+                              </span>
+                              <span className="font-mono-num font-bold text-[#c9580e] dark:text-[#ffd6aa]">
+                                {formatPrice(Math.abs(sp.diffToman), 'IRT')} تومان ({formatPercent(sp.diffPct)})
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
+                )}
+              </section>
 
-                  <div>
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      سقف بازرسی روزانه Gemini
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={5000}
-                      value={geminiDailyLimit}
-                      onChange={(e) => setGeminiDailyLimit(e.target.value)}
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      مدل فعال Gemini
-                    </label>
-                    <select
-                      value={geminiModel}
-                      onChange={(e) => setGeminiModel(e.target.value)}
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono"
-                      dir="ltr"
-                    >
-                      {overview.aiService.allowedModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="flex items-end pb-1">
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={geminiEnabled}
-                        onChange={(e) => setGeminiEnabled(e.target.checked)}
-                        className="rounded border-[var(--nn-glass-border)] accent-[#e26a18] w-4 h-4"
-                      />
-                      <span className="text-[var(--nn-soft)] font-medium">
-                        فعال بودن بازرس و دستیار Gemini
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Technical Diagnostics */}
+                <div className="rounded-[10px] glass-panel p-6 space-y-4">
+                  <h2 className="text-base font-bold text-[var(--nn-cream)]">
+                    وضعیت فنی منابع قیمت و هوش مصنوعی
+                  </h2>
+                  <div className="space-y-2.5 text-xs">
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">منبع اصلی انتخاب‌شده:</span>
+                      <span className="font-mono-num font-semibold text-[var(--nn-cream)] dark:text-[#ffd6aa]">
+                        {overview.providers.primary.labelFa || overview.providers.primary.id}
                       </span>
-                    </label>
+                    </div>
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">منبع جایگزین (Fallback):</span>
+                      <span className="font-mono-num text-[var(--nn-soft)]">
+                        {overview.providers.fallback?.labelFa || 'ایزی‌ریت'}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1.5 py-2 border-b border-[var(--nn-line)]">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-[var(--nn-mid)]">وضعیت API طلاسنج (TALASANJ_KEY):</span>
+                        <span className="font-mono-num text-[var(--nn-soft)] text-left">
+                          {overview.providers.auxiliary?.keyConfigured
+                            ? 'کلید سرور تنظیم‌شده · '
+                            : 'بدون کلید (حالت عمومی) · '}
+                          {overview.providers.auxiliary?.lastError
+                            ? `خطا (${overview.providers.auxiliary.lastError})`
+                            : overview.providers.auxiliary?.lastFetchAt
+                              ? `بروزرسانی ${formatTehranDateTime(overview.providers.auxiliary.lastSourceTimestamp || overview.providers.auxiliary.lastFetchAt)}`
+                              : 'در انتظار دریافت'}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">منبع جایگزین خرید/فروش (EZRate):</span>
+                      <span className="font-mono-num text-[var(--nn-soft)] text-left">
+                        {overview.providers.secondary.keyConfigured
+                          ? `کلید تنظیم‌شده (${overview.providers.secondary.baseUrl})`
+                          : `آماده (${overview.providers.secondary.baseUrl} · کلید EZRATE_API_KEY تنظیم نشده)`}
+                      </span>
+                    </div>
+                    {overview.providers.secondary.remainingDay !== null &&
+                      overview.providers.secondary.remainingDay !== undefined && (
+                        <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                          <span className="text-[var(--nn-mid)]">سهمیه باقیمانده EZRate:</span>
+                          <span className="font-mono-num text-[var(--nn-soft)]">
+                            روزانه: {toPersianDigits(overview.providers.secondary.remainingDay)} · ماهانه:{' '}
+                            {toPersianDigits(overview.providers.secondary.remainingMonth ?? 0)}
+                          </span>
+                        </div>
+                      )}
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">آخرین درخواست موفق:</span>
+                      <span className="font-mono-num text-[var(--nn-soft)]">
+                        {formatTehranDateTime(overview.priceService.lastSuccessfulFetch)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">خطای اخیر API قیمت:</span>
+                      <span className="text-rose-600 dark:text-rose-400">
+                        {overview.priceService.lastError || 'بدون خطا'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">وضعیت کلید و مدل Gemini:</span>
+                      <span className="font-mono-num text-[var(--nn-soft)]">
+                        {overview.aiService.keyConfigured ? 'کلید تنظیم‌شده' : 'کلید موجود نیست'} ·{' '}
+                        {overview.aiService.modelName} ({overview.aiService.modelVerified ? 'تاییدشده' : 'تاییدنشده'})
+                      </span>
+                    </div>
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">ایجینت کمکی (هنگام محدودیت Gemini):</span>
+                      <span className="font-mono-num text-[var(--nn-soft)]">
+                        {overview.aiService.auxiliaryConfigured ? 'کلید تنظیم‌شده' : 'کلید موجود نیست'} ·{' '}
+                        {overview.aiService.auxiliaryModelName || 'experiential-small-model'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between py-2 border-b border-[var(--nn-line)]">
+                      <span className="text-[var(--nn-mid)]">دوره بازرسی خودکار هوش مصنوعی:</span>
+                      <span className="font-mono-num text-[var(--nn-soft)]">
+                        هر {toPersianDigits(Math.round(overview.aiService.inspectionIntervalSeconds / 60))} دقیقه ({toPersianDigits(overview.aiService.inspectionIntervalSeconds)} ثانیه)
+                      </span>
+                    </div>
+                    <div className="flex justify-between py-2">
+                      <span className="text-[var(--nn-mid)]">خطای اخیر Gemini:</span>
+                      <span className="text-rose-600 dark:text-rose-400">
+                        {overview.aiService.lastError || 'بدون خطا'}
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                  <div>
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      بازه بازرسی هوشمند بروزرسانی API (ثانیه)
-                    </label>
-                    <select
-                      value={inspectionInterval}
-                      onChange={(e) => setInspectionInterval(e.target.value)}
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
-                    >
-                      <option value="300">۳۰۰ ثانیه (هر ۵ دقیقه - پیش‌فرض)</option>
-                      <option value="180">۱۸۰ ثانیه (هر ۳ دقیقه)</option>
-                      <option value="600">۶۰۰ ثانیه (هر ۱۰ دقیقه)</option>
-                      <option value="900">۹۰۰ ثانیه (هر ۱۵ دقیقه)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      بازه بررسی منبع کمکی طلاسنج (ثانیه)
-                    </label>
-                    <select
-                      value={auxiliaryInterval}
-                      onChange={(e) => setAuxiliaryInterval(e.target.value)}
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
-                    >
-                      <option value="20">۲۰ ثانیه (همگام با طلاسنج - پیش‌فرض)</option>
-                      <option value="60">۶۰ ثانیه (هر ۱ دقیقه)</option>
-                      <option value="120">۱۲۰ ثانیه (۲ دقیقه)</option>
-                      <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
-                      <option value="600">۶۰۰ ثانیه (۱۰ دقیقه)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      فاصله بروزرسانی منبع دوم (ثانیه)
-                    </label>
-                    <select
-                      value={secondaryInterval}
-                      onChange={(e) => setSecondaryInterval(e.target.value)}
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
-                    >
-                      <option value="1800">۱۸۰۰ ثانیه (۳۰ دقیقه - بهینه پلن رایگان)</option>
-                      <option value="900">۹۰۰ ثانیه (۱۵ دقیقه)</option>
-                      <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
-                      <option value="60">۶۰ ثانیه (پلن حرفه‌ای)</option>
-                    </select>
-                  </div>
-
-                  <div className="sm:col-span-2">
-                    <label className="block text-[var(--nn-soft)] mb-1">
-                      آدرس پایه سفارشی منبع دوم (اختیاری)
-                    </label>
-                    <input
-                      type="url"
-                      dir="ltr"
-                      value={secondaryUrl}
-                      onChange={(e) => setSecondaryUrl(e.target.value)}
-                      placeholder="https://api.ezrate.me/v1"
-                      className="w-full rounded-lg glass-input px-3 py-2 font-mono"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={savingSettings}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#e26a18] hover:bg-[#f89640] text-[#050302] font-semibold px-4 py-2.5 text-xs transition-colors disabled:opacity-50"
+                {/* Admin System & AI Settings Form */}
+                <form
+                  onSubmit={(e) => void handleSaveSettings(e)}
+                  className="rounded-[10px] glass-panel p-6 space-y-4"
                 >
-                  <Save className="w-4 h-4" />
-                  <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات'}</span>
-                </button>
-              </form>
+                  <h2 className="text-base font-bold text-[var(--nn-cream)]">
+                    پیکربندی هوش مصنوعی و زمان‌بندی سرویس‌ها
+                  </h2>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1">
+                        سقف بازرسی روزانه Gemini
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5000}
+                        value={geminiDailyLimit}
+                        onChange={(e) => setGeminiDailyLimit(e.target.value)}
+                        className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1">
+                        مدل فعال Gemini
+                      </label>
+                      <select
+                        value={geminiModel}
+                        onChange={(e) => setGeminiModel(e.target.value)}
+                        className="w-full rounded-lg glass-input px-3 py-2 font-mono"
+                        dir="ltr"
+                      >
+                        {overview.aiService.allowedModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-2 flex items-center">
+                      <label className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={geminiEnabled}
+                          onChange={(e) => setGeminiEnabled(e.target.checked)}
+                          className="rounded border-[var(--nn-glass-border)] accent-[#e26a18] w-4 h-4"
+                        />
+                        <span className="text-[var(--nn-soft)] font-medium">
+                          فعال بودن بازرس و دستیار فنی Gemini (فقط بازرسی کیفیت و راهنما)
+                        </span>
+                      </label>
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1">
+                        بازه بازرسی هوشمند API (ثانیه)
+                      </label>
+                      <select
+                        value={inspectionInterval}
+                        onChange={(e) => setInspectionInterval(e.target.value)}
+                        className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                      >
+                        <option value="300">۳۰۰ ثانیه (هر ۵ دقیقه - پیش‌فرض)</option>
+                        <option value="180">۱۸۰ ثانیه (هر ۳ دقیقه)</option>
+                        <option value="600">۶۰۰ ثانیه (هر ۱۰ دقیقه)</option>
+                        <option value="900">۹۰۰ ثانیه (هر ۱۵ دقیقه)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1">
+                        بازه بررسی منبع طلاسنج (ثانیه)
+                      </label>
+                      <select
+                        value={auxiliaryInterval}
+                        onChange={(e) => setAuxiliaryInterval(e.target.value)}
+                        className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                      >
+                        <option value="20">۲۰ ثانیه (همگام با طلاسنج - پیش‌فرض)</option>
+                        <option value="60">۶۰ ثانیه (هر ۱ دقیقه)</option>
+                        <option value="120">۱۲۰ ثانیه (۲ دقیقه)</option>
+                        <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
+                        <option value="600">۶۰۰ ثانیه (۱۰ دقیقه)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[var(--nn-soft)] mb-1">
+                        فاصله بروزرسانی EZRate (ثانیه)
+                      </label>
+                      <select
+                        value={secondaryInterval}
+                        onChange={(e) => setSecondaryInterval(e.target.value)}
+                        className="w-full rounded-lg glass-input px-3 py-2 font-mono-num"
+                      >
+                        <option value="1800">۱۸۰۰ ثانیه (۳۰ دقیقه - بهینه پلن رایگان)</option>
+                        <option value="900">۹۰۰ ثانیه (۱۵ دقیقه)</option>
+                        <option value="300">۳۰۰ ثانیه (۵ دقیقه)</option>
+                        <option value="60">۶۰ ثانیه (پلن حرفه‌ای)</option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[var(--nn-soft)] mb-1">
+                        آدرس پایه سفارشی EZRate (اختیاری)
+                      </label>
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={secondaryUrl}
+                        onChange={(e) => setSecondaryUrl(e.target.value)}
+                        placeholder="https://api.ezrate.me/v1"
+                        className="w-full rounded-lg glass-input px-3 py-2 font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#e26a18] hover:bg-[#f89640] text-[#050302] font-semibold px-4 py-2.5 text-xs transition-colors disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات'}</span>
+                  </button>
+                </form>
+              </div>
             </div>
           )}
 

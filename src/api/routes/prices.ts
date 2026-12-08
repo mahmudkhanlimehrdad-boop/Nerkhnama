@@ -23,6 +23,7 @@ pricesRouter.get('/latest', (_req, res) => {
     lastSuccessfulFetch: data.lastSuccessfulFetch,
     serviceAvailable: data.serviceAvailable,
     error: data.error,
+    pricingConfig: data.pricingConfig,
     widget: data.androidWidget,
   });
 });

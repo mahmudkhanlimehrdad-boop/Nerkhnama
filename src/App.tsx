@@ -1,6 +1,7 @@
 import {ExternalLink} from 'lucide-react';
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {BrandLogo} from './components/BrandLogo.tsx';
+import {EzRateWidget} from './components/EzRateWidget.tsx';
 import {HalftoneDotsBackground} from './components/HalftoneDotsBackground.tsx';
 import {Header, type AppRoute} from './components/Header.tsx';
 import {MobileNav} from './components/MobileNav.tsx';
@@ -321,6 +322,7 @@ export default function App() {
                 </p>
               </div>
               <PriceChartSection />
+              <EzRateWidget widgetId="jkn0kuz8wsiu" />
             </div>
           ) : route === '/assistant' ? (
             <AssistantPage />

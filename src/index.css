@@ -170,8 +170,16 @@
   overflow: hidden;
 }
 
+/* Smooth, very slow reading speed for EZRate marquee ticker widget */
+body .ezrate-widget .ezw .ezw-mqt,
+body .ezrate-widget .ezw[dir='rtl'] .ezw-mqt {
+  animation-duration: 280s !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *, *::before, *::after,
+  body .ezrate-widget .ezw .ezw-mqt,
+  body .ezrate-widget .ezw[dir='rtl'] .ezw-mqt {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }

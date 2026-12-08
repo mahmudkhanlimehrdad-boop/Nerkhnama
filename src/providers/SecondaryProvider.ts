@@ -1,5 +1,5 @@
 import {SystemRepository} from '../database/SystemRepository.ts';
-import type {AssetType, RawProviderQuote} from '../types/market.ts';
+import type {AssetType, ProviderComparisonQuote, ProviderHealthStatus, RawProviderQuote} from '../types/market.ts';
 import type {PriceProvider, ProviderFetchResult} from './PriceProvider.ts';
 
 interface EzRateItem {
@@ -38,7 +38,9 @@ export interface EzRateDiagnostics {
   remainingMonth: number | null;
   freshnessSec: number | null;
   lastFetchAt: string | null;
+  lastSourceTimestamp: string | null;
   lastError: string | null;
+  quotesMap: Partial<Record<AssetType, ProviderComparisonQuote>>;
 }
 
 const DEFAULT_EZRATE_BASE_URL = 'https://api.ezrate.me/v1';
@@ -81,11 +83,11 @@ function isDisallowedHost(url: URL): boolean {
 /**
  * SecondaryProvider connects to the real EZRate REST API (https://api.ezrate.me/v1)
  * using the server-side EZRATE_API_KEY secret via X-API-Key header.
- * Never fabricates data if EZRATE_API_KEY is unset or unavailable.
+ * Normalizes any IRR domestic outputs into Toman (IRT) and preserves independent buy/sell prices.
  */
 export class SecondaryProvider implements PriceProvider {
   readonly id = 'ezrate';
-  readonly label = 'EZRate Secondary Feed';
+  readonly label = 'ایزی‌ریت (EZRate)';
 
   diagnostics: EzRateDiagnostics = {
     baseUrl: this.getBaseUrl(),
@@ -94,7 +96,9 @@ export class SecondaryProvider implements PriceProvider {
     remainingMonth: null,
     freshnessSec: null,
     lastFetchAt: null,
+    lastSourceTimestamp: null,
     lastError: null,
+    quotesMap: {},
   };
 
   getBaseUrl(): string {
@@ -120,11 +124,22 @@ export class SecondaryProvider implements PriceProvider {
     }
   }
 
+  getStatus(enabled: boolean): ProviderHealthStatus {
+    if (!enabled) return 'DISABLED';
+    if (!this.isConfigured() || this.diagnostics.lastError) return 'OFFLINE';
+    const ts = this.diagnostics.lastSourceTimestamp || this.diagnostics.lastFetchAt;
+    if (!ts) return 'OFFLINE';
+    const ageMs = Date.now() - Date.parse(ts);
+    if (Number.isNaN(ageMs) || ageMs > 15 * 60 * 1000) return 'STALE';
+    return 'ONLINE';
+  }
+
   getDiagnostics(): EzRateDiagnostics {
     return {
       ...this.diagnostics,
       baseUrl: this.getBaseUrl(),
       keyConfigured: this.isConfigured(),
+      quotesMap: {...this.diagnostics.quotesMap},
     };
   }
 
@@ -220,6 +235,9 @@ export class SecondaryProvider implements PriceProvider {
       this.diagnostics.freshnessSec = freshnessSec;
 
       const quotes: RawProviderQuote[] = [];
+      const quotesMap: Partial<Record<AssetType, ProviderComparisonQuote>> = {};
+      let newestSourceTs: string | null = normalizeIsoTimestamp(json.meta?.as_of);
+
       for (const item of json.data) {
         const symbol = typeof item.symbol === 'string' ? item.symbol.toLowerCase() : '';
         const assetType = EZRATE_SYMBOL_MAP[symbol];
@@ -227,12 +245,14 @@ export class SecondaryProvider implements PriceProvider {
 
         const sourceTimestamp =
           normalizeIsoTimestamp(item.updated_at) ?? normalizeIsoTimestamp(json.meta?.as_of);
+        if (sourceTimestamp && (!newestSourceTs || sourceTimestamp > newestSourceTs)) {
+          newestSourceTs = sourceTimestamp;
+        }
 
         if (assetType === 'xau') {
-          // For global troy ounce, EZRate provides USD price in `usd` field
           const usdPrice = toFiniteNumber(item.usd);
           if (usdPrice === null) continue;
-          quotes.push({
+          const q: RawProviderQuote = {
             assetType: 'xau',
             buyPrice: null,
             sellPrice: null,
@@ -248,28 +268,47 @@ export class SecondaryProvider implements PriceProvider {
             method: 'median',
             isStaleFromSource: false,
             hasIndependentBuySell: false,
-          });
+          };
+          quotes.push(q);
+          quotesMap.xau = {
+            referencePrice: usdPrice,
+            buyPrice: null,
+            sellPrice: null,
+            currency: 'USD',
+            changePct: q.changePct,
+            sourceTimestamp,
+          };
           continue;
         }
 
-        const buyPrice = toFiniteNumber(item.buy);
-        const sellPrice = toFiniteNumber(item.sell);
-        const quoteCurrency = (item.quote || json.meta?.quote || 'IRT').toUpperCase();
-        const unitFa = quoteCurrency === 'IRR' ? 'ریال' : quoteCurrency === 'IRT' ? 'تومان' : quoteCurrency;
+        const rawQuoteCurrency = (item.quote || json.meta?.quote || 'IRT').toUpperCase();
+        const rialDivisor = rawQuoteCurrency === 'IRR' ? 10 : 1;
+        const rawBuy = toFiniteNumber(item.buy);
+        const rawSell = toFiniteNumber(item.sell);
+        const buyPrice = rawBuy !== null ? Math.round(rawBuy / rialDivisor) : null;
+        const sellPrice = rawSell !== null ? Math.round(rawSell / rialDivisor) : null;
 
         const referencePrice =
           buyPrice !== null && sellPrice !== null
             ? Math.round((buyPrice + sellPrice) / 2)
             : sellPrice ?? buyPrice;
 
-        const hasIndependentBuySell = buyPrice !== null && sellPrice !== null;
+        const hasIndependentBuySell =
+          buyPrice !== null &&
+          sellPrice !== null &&
+          buyPrice > 0 &&
+          sellPrice > 0 &&
+          buyPrice <= sellPrice;
 
-        quotes.push({
+        const currency = rawQuoteCurrency === 'IRR' || rawQuoteCurrency === 'IRT' ? 'IRT' : rawQuoteCurrency;
+        const unitFa = currency === 'IRT' ? 'تومان' : currency;
+
+        const q: RawProviderQuote = {
           assetType,
           buyPrice,
           sellPrice,
           referencePrice,
-          currency: quoteCurrency,
+          currency,
           unit: unitFa,
           source: this.id,
           sourceTimestamp,
@@ -283,11 +322,22 @@ export class SecondaryProvider implements PriceProvider {
           method: 'median',
           isStaleFromSource: Boolean(item.low_sources),
           hasIndependentBuySell,
-        });
+        };
+        quotes.push(q);
+        quotesMap[assetType] = {
+          referencePrice,
+          buyPrice,
+          sellPrice,
+          currency,
+          changePct: q.changePct,
+          sourceTimestamp,
+        };
       }
 
       this.diagnostics.lastFetchAt = fetchedAt;
+      this.diagnostics.lastSourceTimestamp = newestSourceTs;
       this.diagnostics.lastError = null;
+      this.diagnostics.quotesMap = quotesMap;
 
       return {
         providerId: this.id,

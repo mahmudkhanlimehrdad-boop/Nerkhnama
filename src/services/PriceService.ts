@@ -1,17 +1,28 @@
 import {PriceRepository} from '../database/PriceRepository.ts';
 import {SystemRepository} from '../database/SystemRepository.ts';
 import {NerkhAraProvider} from '../providers/NerkhAraProvider.ts';
+import type {ProviderFetchResult} from '../providers/PriceProvider.ts';
 import {SecondaryProvider} from '../providers/SecondaryProvider.ts';
 import {TalasanjProvider} from '../providers/TalasanjProvider.ts';
 import type {
   AndroidWidgetPayload,
   AssetType,
   PriceRecord,
+  PricingSettingsConfig,
+  ProviderComparisonRow,
+  ProviderHealthStatus,
+  ProviderSourceId,
   PublicAssetPrice,
   RawProviderQuote,
+  SourceSpreadComparison,
 } from '../types/market.ts';
 import {InspectionService} from './InspectionService.ts';
-import {ValidationService} from './ValidationService.ts';
+import {
+  PROVIDER_LABELS_FA,
+  calculateBuySellPrices,
+  parsePricingConfigFromSettings,
+} from './PricingEngine.ts';
+import {ValidationService, type ValidationOutcome} from './ValidationService.ts';
 
 const ASSET_META: Record<AssetType, {titleFa: string; subtitleFa: string; unitFa: string}> = {
   gold_18k: {
@@ -32,12 +43,13 @@ const ASSET_META: Record<AssetType, {titleFa: string; subtitleFa: string; unitFa
 };
 
 const TARGET_ASSETS: AssetType[] = ['gold_18k', 'gold_mesghal', 'xau'];
+const ALL_PROVIDERS: ProviderSourceId[] = ['talasanj', 'ezrate', 'nerkhara'];
 const STALE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
 const MANUAL_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown against excessive manual clicks
 const AUTO_AI_SCHEDULER_COOLDOWN_MS = 5 * 60 * 1000; // Prevent 20s price ticks from exhausting daily AI quota
 
-const primaryProvider = new NerkhAraProvider();
-const secondaryProvider = new SecondaryProvider();
+const nerkharaProvider = new NerkhAraProvider();
+const ezrateProvider = new SecondaryProvider();
 const talasanjProvider = new TalasanjProvider();
 
 let inFlightFetch: Promise<FetchCycleResult> | null = null;
@@ -51,6 +63,7 @@ export interface FetchCycleResult {
   rejectedCount: number;
   reviewCount: number;
   auxiliaryUsed?: boolean;
+  activeSources?: Record<AssetType, string | null>;
   error?: string;
 }
 
@@ -60,18 +73,26 @@ export const PriceService = {
   lastError: null as string | null,
   lastManualRefreshAtMs: 0,
   lastSecondaryFetchAtMs: 0,
-  lastTalasanjFetchAtMs: 0,
-  lastTalasanjQuotes: [] as RawProviderQuote[],
-  lastSecondaryQuotes: [] as RawProviderQuote[],
+  lastAuxiliaryFetchAtMs: 0,
+  lastProviderQuotes: {
+    talasanj: [] as RawProviderQuote[],
+    ezrate: [] as RawProviderQuote[],
+    nerkhara: [] as RawProviderQuote[],
+  } as Record<ProviderSourceId, RawProviderQuote[]>,
+  lastProviderErrors: {
+    talasanj: null as string | null,
+    ezrate: null as string | null,
+    nerkhara: null as string | null,
+  } as Record<ProviderSourceId, string | null>,
   lastAutoAiInspectAtMs: 0,
   isFetching: false,
 
+  getPricingConfig(): PricingSettingsConfig {
+    return parsePricingConfigFromSettings(SystemRepository.getAllSettings());
+  },
+
   getRefreshIntervalSeconds(): number {
-    const raw = Number.parseInt(SystemRepository.getSetting('refresh_interval_seconds'), 10);
-    if (Number.isFinite(raw) && raw >= 20 && raw <= 3600) {
-      return raw;
-    }
-    return 20;
+    return this.getPricingConfig().refreshIntervalSeconds;
   },
 
   getSecondaryIntervalSeconds(): number {
@@ -91,7 +112,27 @@ export const PriceService = {
   },
 
   getLatestAuxiliaryQuotes(): RawProviderQuote[] {
-    return [...this.lastTalasanjQuotes, ...this.lastSecondaryQuotes];
+    return [
+      ...this.lastProviderQuotes.talasanj,
+      ...this.lastProviderQuotes.ezrate,
+      ...this.lastProviderQuotes.nerkhara,
+    ];
+  },
+
+  getProviderPriorityOrder(config: PricingSettingsConfig): ProviderSourceId[] {
+    const ordered: ProviderSourceId[] = [];
+    const pushIfValid = (id: ProviderSourceId | 'none') => {
+      if (id === 'none') return;
+      if (!config.providerEnabled[id]) return;
+      if (!ordered.includes(id)) ordered.push(id);
+    };
+
+    pushIfValid(config.primaryProvider);
+    pushIfValid(config.fallbackProvider);
+    for (const id of ALL_PROVIDERS) {
+      pushIfValid(id);
+    }
+    return ordered;
   },
 
   startScheduler(): void {
@@ -116,6 +157,12 @@ export const PriceService = {
 
   restartScheduler(): void {
     this.startScheduler();
+  },
+
+  async fetchSingleProvider(providerId: ProviderSourceId): Promise<ProviderFetchResult> {
+    if (providerId === 'talasanj') return talasanjProvider.fetchLatestPrices();
+    if (providerId === 'ezrate') return ezrateProvider.fetchLatestPrices();
+    return nerkharaProvider.fetchLatestPrices();
   },
 
   async refreshPrices(
@@ -148,103 +195,15 @@ export const PriceService = {
       this.lastAttemptAt = new Date().toISOString();
 
       try {
-        const nowMs = Date.now();
-        const auxiliaryIntervalMs = this.getAuxiliaryIntervalSeconds() * 1000;
-        const shouldFetchTalasanjNow =
-          trigger === 'startup' ||
-          trigger === 'admin' ||
-          trigger === 'manual' ||
-          nowMs - this.lastTalasanjFetchAtMs >= Math.max(0, auxiliaryIntervalMs - 2000);
+        const config = this.getPricingConfig();
+        const priorityOrder = this.getProviderPriorityOrder(config);
 
-        const [primaryResult, initialTalasanjResult] = await Promise.all([
-          primaryProvider.fetchLatestPrices(),
-          shouldFetchTalasanjNow ? talasanjProvider.fetchLatestPrices() : Promise.resolve(null),
-        ]);
-
-        let talasanjResult = initialTalasanjResult;
-        const primaryMissingAsset = TARGET_ASSETS.some(
-          (asset) => !primaryResult.quotes.some((q) => q.assetType === asset)
-        );
-        // If primary failed or missed an asset and Talasanj wasn't fetched yet in this round, fetch Talasanj immediately as fallback
-        if (!talasanjResult && (primaryResult.error || primaryMissingAsset)) {
-          talasanjResult = await talasanjProvider.fetchLatestPrices();
-        }
-
-        let talasanjQuotes: RawProviderQuote[] = this.lastTalasanjQuotes;
-        if (talasanjResult) {
-          this.lastTalasanjFetchAtMs = nowMs;
-          if (talasanjResult.error && talasanjResult.quotes.length === 0) {
-            SystemRepository.log(
-              'talasanj_provider',
-              'WARN',
-              `خطا در دریافت از منبع کمکی طلاسنج: ${talasanjResult.error}`
-            );
-          } else if (talasanjResult.quotes.length > 0) {
-            talasanjQuotes = talasanjResult.quotes;
-            this.lastTalasanjQuotes = talasanjQuotes;
-          }
-        }
-
-        let secondaryQuotes: RawProviderQuote[] = [];
-        const secondaryIntervalMs = this.getSecondaryIntervalSeconds() * 1000;
-        const shouldFetchSecondary =
-          secondaryProvider.isConfigured() &&
-          (trigger === 'startup' ||
-            trigger === 'admin' ||
-            nowMs - this.lastSecondaryFetchAtMs >= secondaryIntervalMs);
-
-        if (shouldFetchSecondary) {
-          this.lastSecondaryFetchAtMs = nowMs;
-          const secResult = await secondaryProvider.fetchLatestPrices();
-          secondaryQuotes = secResult.quotes;
-          if (secResult.quotes.length > 0) {
-            this.lastSecondaryQuotes = secResult.quotes;
-          }
-          if (secResult.error && secResult.quotes.length === 0) {
-            SystemRepository.log('secondary_provider', 'WARN', `خطا در منبع دوم (EZRate): ${secResult.error}`);
-          } else if (secResult.quotes.length > 0) {
-            const secOutcomes = ValidationService.validateBatch(secResult.quotes);
-            for (const sq of secResult.quotes) {
-              const so = secOutcomes.get(sq);
-              if (!so) continue;
-              const secRef =
-                typeof sq.referencePrice === 'number' && Number.isFinite(sq.referencePrice)
-                  ? sq.referencePrice
-                  : 0;
-              PriceRepository.insertIfNotDuplicate({
-                asset_type: sq.assetType,
-                buy_price: sq.buyPrice,
-                sell_price: sq.sellPrice,
-                reference_price: secRef,
-                currency: sq.currency || 'UNKNOWN',
-                unit: sq.unit || 'نامشخص',
-                source: sq.source,
-                source_timestamp: sq.sourceTimestamp || secResult.fetchedAt,
-                received_at: sq.receivedAt,
-                validation_status: so.status,
-                inspection_status: 'PENDING',
-                change_pct: sq.changePct,
-                spread_pct: sq.spreadPct,
-                sources_count: sq.sourcesCount,
-                method: sq.method,
-                validation_notes: so.notes.length > 0 ? so.notes.join(' | ') : null,
-                is_stale: so.isStale,
-              });
-            }
-          }
-        }
-
-        if (
-          primaryResult.error &&
-          primaryResult.quotes.length === 0 &&
-          talasanjQuotes.length === 0 &&
-          secondaryQuotes.length === 0
-        ) {
-          this.lastError = `خطا در دریافت از سرویس قیمت (${primaryResult.error})`;
-          SystemRepository.log('price_provider', 'ERROR', this.lastError);
+        if (priorityOrder.length === 0) {
+          this.lastError = 'هیچ منبع قیمتی در پنل مدیریت فعال نیست.';
+          SystemRepository.log('price_provider', 'WARN', this.lastError);
           return {
             success: false,
-            fetchedAt: primaryResult.fetchedAt,
+            fetchedAt: new Date().toISOString(),
             insertedCount: 0,
             skippedDuplicateCount: 0,
             rejectedCount: 0,
@@ -253,35 +212,111 @@ export const PriceService = {
           };
         }
 
-        const outcomes = ValidationService.validateBatch(primaryResult.quotes);
-        const talasanjOutcomes = ValidationService.validateBatch(talasanjQuotes);
+        const nowMs = Date.now();
+        const auxIntervalMs = this.getAuxiliaryIntervalSeconds() * 1000;
+        const secIntervalMs = this.getSecondaryIntervalSeconds() * 1000;
 
-        // Cross-source divergence check against EZRate and Talasanj
-        for (const quote of primaryResult.quotes) {
-          const outcome = outcomes.get(quote);
-          if (!outcome || outcome.status === 'REJECTED' || quote.referencePrice === null) continue;
-
-          const matchSec = secondaryQuotes.find((s) => s.assetType === quote.assetType);
-          if (matchSec?.referencePrice && matchSec.currency === quote.currency) {
-            const diffPct =
-              Math.abs(quote.referencePrice - matchSec.referencePrice) / quote.referencePrice;
-            if (diffPct > 0.025) {
-              outcome.status = 'REVIEW';
-              outcome.notes.push(
-                `اختلاف ${(diffPct * 100).toFixed(2)}٪ بین منبع اصلی و منبع دوم (${matchSec.source}).`
-              );
-            }
+        // Determine which enabled providers should fetch on this round
+        const shouldFetch = (id: ProviderSourceId): boolean => {
+          if (!config.providerEnabled[id]) return false;
+          if (id === 'ezrate' && !ezrateProvider.isConfigured()) return false;
+          if (id === config.primaryProvider) return true;
+          if (trigger === 'startup' || trigger === 'admin' || trigger === 'manual') return true;
+          if (id === 'ezrate') {
+            return nowMs - this.lastSecondaryFetchAtMs >= secIntervalMs;
           }
+          return nowMs - this.lastAuxiliaryFetchAtMs >= Math.max(0, auxIntervalMs - 2000);
+        };
 
-          const matchTalasanj = talasanjQuotes.find((t) => t.assetType === quote.assetType);
-          if (matchTalasanj?.referencePrice && matchTalasanj.currency === quote.currency) {
-            const diffPct =
-              Math.abs(quote.referencePrice - matchTalasanj.referencePrice) / quote.referencePrice;
-            if (diffPct > 0.035) {
-              outcome.status = 'REVIEW';
-              outcome.notes.push(
-                `اختلاف ${(diffPct * 100).toFixed(2)}٪ بین منبع اصلی و منبع کمکی طلاسنج.`
+        const initialTargets = priorityOrder.filter(shouldFetch);
+        const resultsMap = new Map<ProviderSourceId, ProviderFetchResult>();
+
+        const fetchedResults = await Promise.all(
+          initialTargets.map(async (id) => ({
+            id,
+            result: await this.fetchSingleProvider(id),
+          }))
+        );
+
+        for (const {id, result} of fetchedResults) {
+          resultsMap.set(id, result);
+          if (id === 'ezrate') this.lastSecondaryFetchAtMs = nowMs;
+          if (id !== config.primaryProvider && id !== 'ezrate') this.lastAuxiliaryFetchAtMs = nowMs;
+
+          if (result.quotes.length > 0) {
+            this.lastProviderQuotes[id] = result.quotes;
+            this.lastProviderErrors[id] = null;
+          } else if (result.error) {
+            this.lastProviderErrors[id] = result.error;
+          }
+        }
+
+        // Immediate fallback fetch: if any target asset lacks a fresh quote from fetched providers, query remaining enabled providers
+        const checkAnyAssetNeedsFallback = (): boolean => {
+          for (const assetType of TARGET_ASSETS) {
+            const hasFromFetched = priorityOrder.some((id) => {
+              const res = resultsMap.get(id);
+              return res?.quotes.some((q) => q.assetType === assetType && q.referencePrice && q.referencePrice > 0);
+            });
+            if (!hasFromFetched) return true;
+          }
+          return false;
+        };
+
+        if (checkAnyAssetNeedsFallback()) {
+          for (const id of priorityOrder) {
+            if (resultsMap.has(id)) continue;
+            if (id === 'ezrate' && !ezrateProvider.isConfigured()) continue;
+            const res = await this.fetchSingleProvider(id);
+            resultsMap.set(id, res);
+            if (id === 'ezrate') this.lastSecondaryFetchAtMs = nowMs;
+            if (res.quotes.length > 0) {
+              this.lastProviderQuotes[id] = res.quotes;
+              this.lastProviderErrors[id] = null;
+            } else if (res.error) {
+              this.lastProviderErrors[id] = res.error;
+            }
+            if (!checkAnyAssetNeedsFallback()) break;
+          }
+        }
+
+        // Validate each provider's quotes
+        const outcomesByProvider = new Map<
+          ProviderSourceId,
+          Map<RawProviderQuote, ValidationOutcome>
+        >();
+        for (const id of priorityOrder) {
+          const quotes = resultsMap.get(id)?.quotes || this.lastProviderQuotes[id] || [];
+          if (quotes.length > 0) {
+            outcomesByProvider.set(id, ValidationService.validateBatch(quotes));
+          }
+        }
+
+        // Cross-source divergence check among currently active providers
+        for (const id of priorityOrder) {
+          const resQuotes = resultsMap.get(id)?.quotes || [];
+          const outcomes = outcomesByProvider.get(id);
+          if (!outcomes || resQuotes.length === 0) continue;
+
+          for (const quote of resQuotes) {
+            const outcome = outcomes.get(quote);
+            if (!outcome || outcome.status === 'REJECTED' || !quote.referencePrice) continue;
+
+            for (const otherId of priorityOrder) {
+              if (otherId === id) continue;
+              const otherQuotes = resultsMap.get(otherId)?.quotes || this.lastProviderQuotes[otherId] || [];
+              const otherMatch = otherQuotes.find(
+                (oq) => oq.assetType === quote.assetType && oq.currency === quote.currency && oq.referencePrice
               );
+              if (!otherMatch?.referencePrice) continue;
+              const diffPct =
+                Math.abs(quote.referencePrice - otherMatch.referencePrice) / quote.referencePrice;
+              if (diffPct > 0.035) {
+                outcome.status = 'REVIEW';
+                outcome.notes.push(
+                  `اختلاف ${(diffPct * 100).toFixed(2)}٪ بین ${PROVIDER_LABELS_FA[id]} و ${PROVIDER_LABELS_FA[otherId]}.`
+                );
+              }
             }
           }
         }
@@ -290,128 +325,125 @@ export const PriceService = {
         let skippedDuplicateCount = 0;
         let rejectedCount = 0;
         let reviewCount = 0;
+        let auxiliaryUsed = false;
         const newlyInsertedForAi: PriceRecord[] = [];
         const latestRecordsForAi: PriceRecord[] = [];
-        const primaryHandledAssets = new Map<
-          AssetType,
-          {
-            rejected: boolean;
-            isHealthyFresh: boolean;
-            sourceTimestampMs: number;
-            referencePrice: number;
-          }
-        >();
+        const activeSources: Record<AssetType, string | null> = {
+          gold_18k: null,
+          gold_mesghal: null,
+          xau: null,
+        };
 
-        for (const quote of primaryResult.quotes) {
-          const outcome = outcomes.get(quote);
-          if (!outcome) continue;
-
-          if (outcome.status === 'REJECTED') rejectedCount++;
-          if (outcome.status === 'REVIEW') reviewCount++;
-
-          const referencePrice =
-            typeof quote.referencePrice === 'number' && Number.isFinite(quote.referencePrice)
-              ? quote.referencePrice
-              : 0;
-
-          const {inserted, record} = PriceRepository.insertIfNotDuplicate({
-            asset_type: quote.assetType,
-            buy_price: quote.buyPrice,
-            sell_price: quote.sellPrice,
-            reference_price: referencePrice,
-            currency: quote.currency || 'UNKNOWN',
-            unit: quote.unit || 'نامشخص',
-            source: quote.source,
-            source_timestamp: quote.sourceTimestamp || primaryResult.fetchedAt,
-            received_at: quote.receivedAt,
-            validation_status: outcome.status,
-            inspection_status: outcome.status === 'REJECTED' ? 'SKIPPED' : 'PENDING',
-            change_pct: quote.changePct,
-            spread_pct: quote.spreadPct,
-            sources_count: quote.sourcesCount,
-            method: quote.method,
-            validation_notes: outcome.notes.length > 0 ? outcome.notes.join(' | ') : null,
-            is_stale: outcome.isStale,
-          });
-
-          const tsMs = quote.sourceTimestamp ? Date.parse(quote.sourceTimestamp) : 0;
-          primaryHandledAssets.set(quote.assetType, {
-            rejected: outcome.status === 'REJECTED',
-            isHealthyFresh: outcome.status !== 'REJECTED' && !outcome.isStale,
-            sourceTimestampMs: Number.isNaN(tsMs) ? 0 : tsMs,
-            referencePrice,
-          });
-
-          if (inserted && record) {
-            insertedCount++;
-            if (record.validation_status !== 'REJECTED') {
-              newlyInsertedForAi.push(record);
-            }
-          } else {
-            skippedDuplicateCount++;
-          }
-
-          if (record && record.validation_status !== 'REJECTED') {
-            latestRecordsForAi.push(record);
-          }
-        }
-
-        // Auxiliary Talasanj sync & rescue: fill missing/rejected assets OR apply fresher 20s Talasanj updates
-        const auxiliaryRescuedAssets: AssetType[] = [];
+        // For each target asset, pick the highest-priority valid quote (preferring live fresh fetch, then healthy cached)
         for (const assetType of TARGET_ASSETS) {
-          const primaryState = primaryHandledAssets.get(assetType);
-          const talQuote = talasanjQuotes.find((q) => q.assetType === assetType);
-          if (!talQuote) continue;
+          let chosen: {
+            providerId: ProviderSourceId;
+            quote: RawProviderQuote;
+            outcome: ValidationOutcome;
+          } | null = null;
 
-          const talOutcome = talasanjOutcomes.get(talQuote);
-          if (!talOutcome || talOutcome.status === 'REJECTED') continue;
+          // Pass 1: fresh quote received in THIS fetch round, non-rejected, non-stale
+          for (const pid of priorityOrder) {
+            const res = resultsMap.get(pid);
+            if (!res) continue;
+            const quote = res.quotes.find((q) => q.assetType === assetType);
+            if (!quote) continue;
+            const outcome = outcomesByProvider.get(pid)?.get(quote);
+            if (!outcome) continue;
 
-          const talTsMs = talQuote.sourceTimestamp ? Date.parse(talQuote.sourceTimestamp) : 0;
-          const isTalFresh = !talOutcome.isStale && Number.isFinite(talTsMs) && talTsMs > 0;
-          const talRef =
-            typeof talQuote.referencePrice === 'number' && Number.isFinite(talQuote.referencePrice)
-              ? talQuote.referencePrice
-              : 0;
-          const talIsNewer = isTalFresh && (!primaryState || talTsMs > primaryState.sourceTimestampMs);
-          const talHasNewPrice = primaryState ? talRef !== primaryState.referencePrice : true;
+            if (outcome.status === 'REJECTED') {
+              rejectedCount++;
+              // Audit rejected quote into DB so Admin Rejected tab logs it
+              PriceRepository.insertIfNotDuplicate({
+                asset_type: quote.assetType,
+                buy_price: quote.buyPrice,
+                sell_price: quote.sellPrice,
+                reference_price:
+                  typeof quote.referencePrice === 'number' && Number.isFinite(quote.referencePrice)
+                    ? quote.referencePrice
+                    : 0,
+                currency: quote.currency || 'UNKNOWN',
+                unit: quote.unit || 'نامشخص',
+                source: quote.source,
+                source_timestamp: quote.sourceTimestamp || res.fetchedAt,
+                received_at: quote.receivedAt,
+                validation_status: 'REJECTED',
+                inspection_status: 'SKIPPED',
+                change_pct: quote.changePct,
+                spread_pct: quote.spreadPct,
+                sources_count: quote.sourcesCount,
+                method: quote.method,
+                validation_notes: outcome.notes.join(' | ') || null,
+                is_stale: outcome.isStale,
+              });
+              continue;
+            }
 
-          const needsRescue =
-            !primaryState ||
-            primaryState.rejected ||
-            (!primaryState.isHealthyFresh && talIsNewer) ||
-            (talIsNewer && (talHasNewPrice || talTsMs - primaryState.sourceTimestampMs >= 20000));
+            if (!outcome.isStale) {
+              chosen = {providerId: pid, quote, outcome};
+              break;
+            }
+          }
 
-          if (!needsRescue) continue;
+          // Pass 2: if no fresh quote in this round, accept non-rejected quote from this round even if stale
+          if (!chosen) {
+            for (const pid of priorityOrder) {
+              const res = resultsMap.get(pid);
+              if (!res) continue;
+              const quote = res.quotes.find((q) => q.assetType === assetType);
+              if (!quote) continue;
+              const outcome = outcomesByProvider.get(pid)?.get(quote);
+              if (!outcome || outcome.status === 'REJECTED') continue;
+              chosen = {providerId: pid, quote, outcome};
+              break;
+            }
+          }
+
+          if (!chosen) continue;
+
+          if (chosen.outcome.status === 'REVIEW') reviewCount++;
+          if (chosen.providerId !== config.primaryProvider) {
+            auxiliaryUsed = true;
+          }
+          activeSources[assetType] = chosen.providerId;
 
           const refPrice =
-            typeof talQuote.referencePrice === 'number' && Number.isFinite(talQuote.referencePrice)
-              ? talQuote.referencePrice
+            typeof chosen.quote.referencePrice === 'number' &&
+            Number.isFinite(chosen.quote.referencePrice)
+              ? chosen.quote.referencePrice
               : 0;
-          const auxNote = talOutcome.notes.length > 0
-            ? `${talOutcome.notes.join(' | ')} | دریافت‌شده از منبع کمکی طلاسنج`
-            : 'دریافت‌شده از منبع کمکی طلاسنج (پشتیبان/تازه‌سازی)';
+
+          const fallbackNote =
+            chosen.providerId !== config.primaryProvider
+              ? `دریافت از منبع جایگزین (${PROVIDER_LABELS_FA[chosen.providerId]})`
+              : null;
+          const combinedNotes = [
+            ...chosen.outcome.notes,
+            ...(fallbackNote ? [fallbackNote] : []),
+          ]
+            .filter(Boolean)
+            .join(' | ');
 
           const {inserted, record} = PriceRepository.insertIfNotDuplicate({
-            asset_type: talQuote.assetType,
-            buy_price: talQuote.buyPrice,
-            sell_price: talQuote.sellPrice,
+            asset_type: chosen.quote.assetType,
+            buy_price: chosen.quote.buyPrice,
+            sell_price: chosen.quote.sellPrice,
             reference_price: refPrice,
-            currency: talQuote.currency || 'UNKNOWN',
-            unit: talQuote.unit || 'نامشخص',
-            source: talQuote.source,
-            source_timestamp: talQuote.sourceTimestamp || talQuote.receivedAt,
-            received_at: talQuote.receivedAt,
-            validation_status: talOutcome.status,
+            currency: chosen.quote.currency || 'UNKNOWN',
+            unit: chosen.quote.unit || 'نامشخص',
+            source: chosen.quote.source,
+            source_timestamp: chosen.quote.sourceTimestamp || chosen.quote.receivedAt,
+            received_at: chosen.quote.receivedAt,
+            validation_status: chosen.outcome.status,
             inspection_status: 'PENDING',
-            change_pct: talQuote.changePct,
-            spread_pct: talQuote.spreadPct,
-            sources_count: talQuote.sourcesCount,
-            method: talQuote.method,
-            validation_notes: auxNote,
-            is_stale: talOutcome.isStale,
+            change_pct: chosen.quote.changePct,
+            spread_pct: chosen.quote.spreadPct,
+            sources_count: chosen.quote.sourcesCount,
+            method: chosen.quote.method,
+            validation_notes: combinedNotes || null,
+            is_stale: chosen.outcome.isStale,
           });
 
-          auxiliaryRescuedAssets.push(assetType);
           if (inserted && record) {
             insertedCount++;
             newlyInsertedForAi.push(record);
@@ -419,33 +451,37 @@ export const PriceService = {
             skippedDuplicateCount++;
           }
           if (record) {
-            const idx = latestRecordsForAi.findIndex((r) => r.asset_type === assetType);
-            if (idx >= 0) {
-              latestRecordsForAi[idx] = record;
-            } else {
-              latestRecordsForAi.push(record);
-            }
+            latestRecordsForAi.push(record);
           }
         }
 
-        const effectiveFetchedAt =
-          primaryResult.quotes.length > 0
-            ? primaryResult.fetchedAt
-            : talasanjResult?.fetchedAt || primaryResult.fetchedAt;
+        const primaryRes = resultsMap.get(config.primaryProvider);
+        const anySucceeded = Object.values(activeSources).some(Boolean);
+
+        if (!anySucceeded) {
+          const primaryErr = primaryRes?.error || this.lastProviderErrors[config.primaryProvider] || 'ALL_SOURCES_UNAVAILABLE';
+          this.lastError = `خطا در دریافت قیمت از منابع فعال (${primaryErr})`;
+          SystemRepository.log('price_provider', 'ERROR', this.lastError);
+          return {
+            success: false,
+            fetchedAt: new Date().toISOString(),
+            insertedCount,
+            skippedDuplicateCount,
+            rejectedCount,
+            reviewCount,
+            error: this.lastError,
+          };
+        }
+
+        const effectiveFetchedAt = new Date().toISOString();
         this.lastSuccessfulFetchAt = effectiveFetchedAt;
         this.lastError = null;
 
-        if (primaryResult.error && auxiliaryRescuedAssets.length > 0) {
+        if (auxiliaryUsed) {
           SystemRepository.log(
-            'talasanj_provider',
+            'price_provider',
             'WARN',
-            `منبع اصلی با خطا (${primaryResult.error}) مواجه شد؛ نرخ دارایی‌های (${auxiliaryRescuedAssets.join(', ')}) از منبع کمکی طلاسنج دریافت و بروزرسانی شد.`
-          );
-        } else if (auxiliaryRescuedAssets.length > 0) {
-          SystemRepository.log(
-            'talasanj_provider',
-            'INFO',
-            `بروزرسانی کمکی طلاسنج برای دارایی‌های (${auxiliaryRescuedAssets.join(', ')}) انجام شد.`
+            `منبع اصلی (${PROVIDER_LABELS_FA[config.primaryProvider]}) در دسترس نبود؛ از منبع جایگزین استفاده شد.`
           );
         }
 
@@ -455,7 +491,7 @@ export const PriceService = {
           `دریافت موفق (${trigger}): ${insertedCount} رکورد جدید، ${skippedDuplicateCount} تکراری، ${reviewCount} نیازمند بررسی، ${rejectedCount} ردشده.`
         );
 
-        // Trigger AI inspection immediately on anomalies/manual/startup, or at most every 5m during 20s scheduler ticks
+        // Trigger AI inspection with 5m scheduler cooldown so 20s refreshes preserve AI quota
         const nowForAi = Date.now();
         const schedulerAiDue =
           trigger !== 'scheduler' ||
@@ -487,7 +523,8 @@ export const PriceService = {
           skippedDuplicateCount,
           rejectedCount,
           reviewCount,
-          auxiliaryUsed: auxiliaryRescuedAssets.length > 0,
+          auxiliaryUsed,
+          activeSources,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'UNKNOWN_FETCH_ERROR';
@@ -515,14 +552,25 @@ export const PriceService = {
     }
   },
 
+  getProviderStatus(providerId: ProviderSourceId, config: PricingSettingsConfig): ProviderHealthStatus {
+    const enabled = config.providerEnabled[providerId];
+    if (providerId === 'talasanj') return talasanjProvider.getStatus(enabled);
+    if (providerId === 'ezrate') return ezrateProvider.getStatus(enabled);
+    return nerkharaProvider.getStatus(enabled);
+  },
+
   getLatestApprovedPublicPrices(): {
     assets: Record<AssetType, PublicAssetPrice | null>;
     staleWarning: boolean;
     lastSuccessfulFetch: string | null;
     serviceAvailable: boolean;
     error: string | null;
+    pricingConfig: PricingSettingsConfig;
     androidWidget: AndroidWidgetPayload;
   } {
+    const config = this.getPricingConfig();
+    const priorityOrder = this.getProviderPriorityOrder(config);
+
     const assets: Record<AssetType, PublicAssetPrice | null> = {
       gold_18k: null,
       gold_mesghal: null,
@@ -534,7 +582,20 @@ export const PriceService = {
     let newestTs: string | null = null;
 
     for (const assetType of TARGET_ASSETS) {
-      const latest = PriceRepository.getLatestApprovedByAsset(assetType);
+      // Pick the latest approved record matching highest-priority active source when fresh, otherwise latest approved overall
+      let latest: PriceRecord | null = null;
+      for (const pid of priorityOrder) {
+        const candidate = PriceRepository.getLatestApprovedByAssetAndSource(assetType, pid);
+        if (!candidate) continue;
+        const cMs = Date.parse(candidate.source_timestamp);
+        if (!Number.isNaN(cMs) && nowMs - cMs <= STALE_THRESHOLD_MS) {
+          latest = candidate;
+          break;
+        }
+      }
+      if (!latest) {
+        latest = PriceRepository.getLatestApprovedByAsset(assetType);
+      }
       if (!latest) continue;
 
       const prev = PriceRepository.getPreviousApprovedByAsset(assetType, latest.id);
@@ -555,15 +616,41 @@ export const PriceService = {
         newestTs = latest.source_timestamp;
       }
 
+      const sourceId = (latest.source as ProviderSourceId) || config.primaryProvider;
+      const sourceStatus: ProviderHealthStatus =
+        this.lastError !== null
+          ? 'OFFLINE'
+          : isStale
+          ? 'STALE'
+          : ALL_PROVIDERS.includes(sourceId)
+          ? this.getProviderStatus(sourceId, config)
+          : 'ONLINE';
+
+      const calc = calculateBuySellPrices({
+        assetType,
+        referencePrice: latest.reference_price,
+        apiBuyPrice: latest.buy_price,
+        apiSellPrice: latest.sell_price,
+        config,
+      });
+
       const meta = ASSET_META[assetType];
       assets[assetType] = {
         assetType,
         titleFa: meta.titleFa,
         subtitleFa: meta.subtitleFa,
-        buyPrice: latest.buy_price,
-        sellPrice: latest.sell_price,
+        buyPrice: calc.buyPrice,
+        sellPrice: calc.sellPrice,
         referencePrice: latest.reference_price,
-        hasIndependentBuySell: latest.buy_price !== null && latest.sell_price !== null,
+        hasIndependentBuySell: calc.hasIndependentBuySell,
+        pricingMode: calc.pricingMode,
+        pricingSource: latest.source,
+        pricingSourceLabel: ALL_PROVIDERS.includes(sourceId)
+          ? PROVIDER_LABELS_FA[sourceId]
+          : latest.source,
+        marginApplied: calc.marginApplied,
+        providerStatus: sourceStatus,
+        isLive: !isStale && this.lastError === null && sourceStatus === 'ONLINE',
         currency: latest.currency,
         unitFa: latest.unit || meta.unitFa,
         changePct: latest.change_pct,
@@ -593,12 +680,18 @@ export const PriceService = {
     const androidWidget: AndroidWidgetPayload = {
       gold18k: {
         price: assets.gold_18k?.referencePrice ?? null,
+        buyPrice: assets.gold_18k?.buyPrice ?? null,
+        sellPrice: assets.gold_18k?.sellPrice ?? null,
+        pricingMode: assets.gold_18k?.pricingMode,
         unit: assets.gold_18k?.currency ?? 'IRT',
         changePct: assets.gold_18k?.changePct ?? assets.gold_18k?.computedChangePct ?? null,
         status: assets.gold_18k?.validationStatus ?? null,
       },
       mesghal: {
         price: assets.gold_mesghal?.referencePrice ?? null,
+        buyPrice: assets.gold_mesghal?.buyPrice ?? null,
+        sellPrice: assets.gold_mesghal?.sellPrice ?? null,
+        pricingMode: assets.gold_mesghal?.pricingMode,
         unit: assets.gold_mesghal?.currency ?? 'IRT',
         changePct: assets.gold_mesghal?.changePct ?? assets.gold_mesghal?.computedChangePct ?? null,
         status: assets.gold_mesghal?.validationStatus ?? null,
@@ -621,15 +714,108 @@ export const PriceService = {
       lastSuccessfulFetch: effectiveLastFetch,
       serviceAvailable: this.lastError === null,
       error: this.lastError,
+      pricingConfig: config,
       androidWidget,
     };
   },
 
+  getProviderComparison(): {
+    providers: ProviderComparisonRow[];
+    spreads: SourceSpreadComparison[];
+  } {
+    const config = this.getPricingConfig();
+    const talDiag = talasanjProvider.getDiagnostics();
+    const ezDiag = ezrateProvider.getDiagnostics();
+    const nkDiag = nerkharaProvider.getDiagnostics();
+
+    const providers: ProviderComparisonRow[] = [
+      {
+        providerId: 'talasanj',
+        labelFa: PROVIDER_LABELS_FA.talasanj,
+        enabled: config.providerEnabled.talasanj,
+        configured: talDiag.keyConfigured,
+        status: talasanjProvider.getStatus(config.providerEnabled.talasanj),
+        lastFetchAt: talDiag.lastFetchAt,
+        lastSourceTimestamp: talDiag.lastSourceTimestamp,
+        lastError: talDiag.lastError,
+        quotes: talDiag.quotesMap,
+      },
+      {
+        providerId: 'ezrate',
+        labelFa: PROVIDER_LABELS_FA.ezrate,
+        enabled: config.providerEnabled.ezrate,
+        configured: ezDiag.keyConfigured,
+        status: ezrateProvider.getStatus(config.providerEnabled.ezrate),
+        lastFetchAt: ezDiag.lastFetchAt,
+        lastSourceTimestamp: ezDiag.lastSourceTimestamp,
+        lastError: ezDiag.lastError,
+        quotes: ezDiag.quotesMap,
+      },
+      {
+        providerId: 'nerkhara',
+        labelFa: PROVIDER_LABELS_FA.nerkhara,
+        enabled: config.providerEnabled.nerkhara,
+        configured: nerkharaProvider.isConfigured(),
+        status: nerkharaProvider.getStatus(config.providerEnabled.nerkhara),
+        lastFetchAt: nkDiag.lastFetchAt,
+        lastSourceTimestamp: nkDiag.lastSourceTimestamp,
+        lastError: nkDiag.lastError,
+        quotes: nkDiag.quotesMap,
+      },
+    ];
+
+    const spreads: SourceSpreadComparison[] = [];
+    for (const assetType of ['gold_18k', 'gold_mesghal'] as const) {
+      for (let i = 0; i < providers.length; i++) {
+        for (let j = i + 1; j < providers.length; j++) {
+          const a = providers[i];
+          const b = providers[j];
+          const qa = a.quotes[assetType];
+          const qb = b.quotes[assetType];
+          if (
+            qa?.referencePrice &&
+            qb?.referencePrice &&
+            qa.referencePrice > 0 &&
+            qb.referencePrice > 0 &&
+            qa.currency === qb.currency
+          ) {
+            const diffToman = Math.round(qa.referencePrice - qb.referencePrice);
+            const base = Math.min(qa.referencePrice, qb.referencePrice);
+            const diffPct = Number(((Math.abs(diffToman) / base) * 100).toFixed(2));
+            spreads.push({
+              assetType,
+              sourceA: a.providerId,
+              sourceB: b.providerId,
+              labelA: a.labelFa,
+              labelB: b.labelFa,
+              priceA: qa.referencePrice,
+              priceB: qb.referencePrice,
+              diffToman,
+              diffPct,
+            });
+          }
+        }
+      }
+    }
+
+    return {providers, spreads};
+  },
+
   getProviderDiagnostics() {
+    const config = this.getPricingConfig();
+    const comparison = this.getProviderComparison();
     return {
       primary: {
-        id: primaryProvider.id,
-        configured: primaryProvider.isConfigured(),
+        id: config.primaryProvider,
+        labelFa: PROVIDER_LABELS_FA[config.primaryProvider],
+        configured: true,
+      },
+      fallback: {
+        id: config.fallbackProvider,
+        labelFa:
+          config.fallbackProvider === 'none'
+            ? 'غیرفعال'
+            : PROVIDER_LABELS_FA[config.fallbackProvider],
       },
       auxiliary: {
         id: talasanjProvider.id,
@@ -638,11 +824,17 @@ export const PriceService = {
         ...talasanjProvider.getDiagnostics(),
       },
       secondary: {
-        id: secondaryProvider.id,
-        configured: secondaryProvider.isConfigured(),
+        id: ezrateProvider.id,
+        configured: ezrateProvider.isConfigured(),
         intervalSeconds: this.getSecondaryIntervalSeconds(),
-        ...secondaryProvider.getDiagnostics(),
+        ...ezrateProvider.getDiagnostics(),
       },
+      nerkhara: {
+        id: nerkharaProvider.id,
+        configured: nerkharaProvider.isConfigured(),
+        ...nerkharaProvider.getDiagnostics(),
+      },
+      comparison,
     };
   },
 };

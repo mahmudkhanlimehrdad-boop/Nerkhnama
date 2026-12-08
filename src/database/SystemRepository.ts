@@ -10,6 +10,17 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   gemini_model: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
   gemini_daily_limit: '350',
   secondary_provider_url: process.env.SECONDARY_PRICE_API_URL || '',
+  buy_sell_enabled: 'true',
+  margin_method: 'fixed',
+  gold_18k_buy_margin: '50000',
+  gold_18k_sell_margin: '50000',
+  gold_mesghal_buy_margin: '200000',
+  gold_mesghal_sell_margin: '200000',
+  primary_provider: 'talasanj',
+  fallback_provider: 'ezrate',
+  provider_talasanj_enabled: 'true',
+  provider_ezrate_enabled: 'true',
+  provider_nerkhara_enabled: 'true',
 };
 
 export const SystemRepository = {

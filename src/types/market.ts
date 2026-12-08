@@ -3,6 +3,31 @@ export type AssetType = 'gold_18k' | 'gold_mesghal' | 'xau';
 export type ValidationStatus = 'APPROVED' | 'REVIEW' | 'REJECTED';
 export type InspectionStatus = 'PENDING' | 'APPROVED' | 'REVIEW' | 'REJECTED' | 'SKIPPED';
 
+export type PricingMethod = 'percent' | 'fixed';
+export type PricingMode = 'api' | 'calculated' | 'hidden';
+export type ProviderSourceId = 'talasanj' | 'ezrate' | 'nerkhara';
+export type FallbackProviderId = ProviderSourceId | 'none';
+export type ProviderHealthStatus = 'ONLINE' | 'STALE' | 'OFFLINE' | 'DISABLED';
+
+export interface MarginApplied {
+  method: PricingMethod;
+  buyMargin: number;
+  sellMargin: number;
+}
+
+export interface PricingSettingsConfig {
+  buySellEnabled: boolean;
+  marginMethod: PricingMethod;
+  gold18kBuyMargin: number;
+  gold18kSellMargin: number;
+  goldMesghalBuyMargin: number;
+  goldMesghalSellMargin: number;
+  primaryProvider: ProviderSourceId;
+  fallbackProvider: FallbackProviderId;
+  providerEnabled: Record<ProviderSourceId, boolean>;
+  refreshIntervalSeconds: number;
+}
+
 export interface RawProviderQuote {
   assetType: AssetType;
   buyPrice: number | null;
@@ -51,6 +76,12 @@ export interface PublicAssetPrice {
   sellPrice: number | null;
   referencePrice: number;
   hasIndependentBuySell: boolean;
+  pricingMode?: PricingMode;
+  pricingSource?: string;
+  pricingSourceLabel?: string;
+  marginApplied?: MarginApplied | null;
+  providerStatus?: ProviderHealthStatus;
+  isLive?: boolean;
   currency: string;
   unitFa: string;
   changePct: number | null;
@@ -64,15 +95,54 @@ export interface PublicAssetPrice {
   validationNotes: string | null;
 }
 
+export interface ProviderComparisonQuote {
+  referencePrice: number | null;
+  buyPrice: number | null;
+  sellPrice: number | null;
+  currency: string;
+  changePct: number | null;
+  sourceTimestamp: string | null;
+}
+
+export interface ProviderComparisonRow {
+  providerId: ProviderSourceId;
+  labelFa: string;
+  enabled: boolean;
+  configured: boolean;
+  status: ProviderHealthStatus;
+  lastFetchAt: string | null;
+  lastSourceTimestamp: string | null;
+  lastError: string | null;
+  quotes: Partial<Record<AssetType, ProviderComparisonQuote>>;
+}
+
+export interface SourceSpreadComparison {
+  assetType: 'gold_18k' | 'gold_mesghal';
+  sourceA: ProviderSourceId;
+  sourceB: ProviderSourceId;
+  labelA: string;
+  labelB: string;
+  priceA: number;
+  priceB: number;
+  diffToman: number;
+  diffPct: number;
+}
+
 export interface AndroidWidgetPayload {
   gold18k: {
     price: number | null;
+    buyPrice?: number | null;
+    sellPrice?: number | null;
+    pricingMode?: PricingMode;
     unit: string;
     changePct: number | null;
     status: ValidationStatus | null;
   };
   mesghal: {
     price: number | null;
+    buyPrice?: number | null;
+    sellPrice?: number | null;
+    pricingMode?: PricingMode;
     unit: string;
     changePct: number | null;
     status: ValidationStatus | null;
